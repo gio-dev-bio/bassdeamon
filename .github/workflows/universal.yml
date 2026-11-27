@@ -1,13 +1,15 @@
 name: BassDeamon macOS Universal
 on:
   push:
-    branches: ['build/bassdeamon-1.0.15-universal', 'fix/gui-regression']
+    branches: ['build/bassdeamon-1.0.16-universal']
   workflow_dispatch:
 permissions:
   contents: read
+defaults:
+  run:
+    shell: bash
 jobs:
   macos:
-    if: "!contains(github.event.head_commit.message, '[gui-review]')"
     runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
@@ -27,69 +29,76 @@ jobs:
         with:
           path: build
           key: macos-universal-${{ hashFiles('CMakeLists.txt') }}-${{ github.sha }}
-      - run: ctest --test-dir build -C Release --parallel 2 --output-on-failure
-        env:
-          BASSDEAMON_AUTO_MIX_PREVIEW: ${{ github.workspace }}/GUI-AutoMix.png
-      - name: Check native host bypass and signal routing
+      - name: Test the DSP, white noise response, state and editor
+        run: ctest --test-dir build -C Release --parallel 2 --verbose --output-log validation-results.txt
+      - name: Check host bypass, stereo sidechain and Analyzer POST
         run: build/plugin_tests_artefacts/Release/plugin_tests --signals "$RUNNER_TEMP/bassdeamon-signal-audit"
-      - name: Verify architectures and sign
+      - name: Verify architectures and sign the plugin bundle
         run: |
           bundle=build/BassDeamon_artefacts/Release/VST3/BassDeamon.vst3
-          lipo -archs "$bundle/Contents/MacOS/BassDeamon"
           lipo "$bundle/Contents/MacOS/BassDeamon" -verify_arch x86_64 arm64
           codesign --force --sign - --timestamp=none "$bundle"
           codesign --verify --strict --verbose=2 "$bundle"
-      - name: Capture the actual editor
-        run: build/plugin_tests_artefacts/Release/plugin_tests --capture "$PWD/GUI-Preview.png"
-      - name: Require visual evidence and source identity
+      - name: Build the Installer package
         run: |
-          for image in GUI-Preview.png GUI-Raw.png GUI-Raw-Advanced.png GUI-Duck-Raw.png; do
-            test -s "$image"
-          done
+          bundle=build/BassDeamon_artefacts/Release/VST3/BassDeamon.vst3
+          version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$bundle/Contents/Info.plist")"
+          bash scripts/package-macos.sh "$bundle" "BassDeamon-$version-macOS-Universal.pkg"
+          shasum -a 256 "$bundle/Contents/MacOS/BassDeamon" | cut -d ' ' -f1 > VST3-SHA256.txt
           git rev-parse HEAD > BUILD-COMMIT.txt
-          shasum -a 256 GUI-Preview.png GUI-Raw.png GUI-Raw-Advanced.png GUI-Duck-Raw.png build/BassDeamon_artefacts/Release/VST3/BassDeamon.vst3/Contents/MacOS/BassDeamon > BUILD-SHA256.txt
-      - name: Package Universal plugin
-        run: |
-          package="$PWD/BassDeamon-1.0.15-macOS-Universal.zip"
-          (cd build/BassDeamon_artefacts/Release/VST3 && zip -Xqr "$package" BassDeamon.vst3)
-          bash -n Installa_Aggiorna.command
-          chmod +x Installa_Aggiorna.command
-          zip -Xj "$package" INSTALL.txt Installa_Aggiorna.command docs/RELEASE_1.0.15_IT.md BUILD-COMMIT.txt BUILD-SHA256.txt GUI-Preview.png GUI-Raw.png GUI-Raw-Advanced.png GUI-Duck-Raw.png GUI-AutoMix.png
-          unzip -t "$package"
-          unzip -q "$package" -d package-verification
-          bundle=package-verification/BassDeamon.vst3
-          lipo "$bundle/Contents/MacOS/BassDeamon" -verify_arch x86_64 arm64
-          codesign --verify --strict --verbose=2 "$bundle"
-      - name: Test installation and replacement from the extracted ZIP
-        run: |
-          source=package-verification/BassDeamon.vst3
-          installed=/Library/Audio/Plug-Ins/VST3/BassDeamon.vst3
-          test ! -e "$installed" && test ! -L "$installed"
-          test -x package-verification/Installa_Aggiorna.command
-          test ! -e package-verification/install.sh
-          trap 'sudo /bin/rm -rf -- "$installed"' EXIT
-          xattr -w com.apple.quarantine '0081;00000000;InstallerTest;' "$source/Contents/MacOS/BassDeamon"
-          package-verification/Installa_Aggiorna.command </dev/null
-          test -x "$installed/Contents/MacOS/BassDeamon"
-          attributes="$(sudo xattr -r "$installed")"
-          [[ "$attributes" != *com.apple.quarantine* ]]
-          codesign --verify --strict "$installed"
-          sudo touch "$installed/Contents/old-version-test"
-          xattr -r -d com.apple.quarantine "$source"
-          package-verification/Installa_Aggiorna.command </dev/null
-          test ! -e "$installed/Contents/old-version-test"
-          cmp "$source/Contents/MacOS/BassDeamon" "$installed/Contents/MacOS/BassDeamon"
-          codesign --verify --strict "$installed"
       - uses: actions/upload-artifact@v4
         with:
-          name: BassDeamon-1.0.15-macOS-Universal
+          name: BassDeamon-macOS-Universal-PKG
           path: |
-            BassDeamon-1.0.15-macOS-Universal.zip
-            GUI-AutoMix.png
-            GUI-Preview.png
-            GUI-Raw.png
-            GUI-Raw-Advanced.png
-            GUI-Duck-Raw.png
-            GUI-Phase-AB.png
-            GUI-ScopeComparePre.png
+            BassDeamon-*-macOS-Universal.pkg
+            VST3-SHA256.txt
+            BUILD-COMMIT.txt
+            validation-results.txt
           if-no-files-found: error
+  install-and-validate:
+    needs: macos
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26-intel
+            arch: x86_64
+          - runner: macos-15
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: BassDeamon-macOS-Universal-PKG
+      - name: Verify clean install and replacement in the VST3 directory
+        run: |
+          packages=(BassDeamon-*-macOS-Universal.pkg)
+          test "${#packages[@]}" -eq 1
+          installed=/Library/Audio/Plug-Ins/VST3/BassDeamon.vst3
+          test ! -e "$installed" && test ! -L "$installed"
+          sudo installer -pkg "${packages[0]}" -target /
+          test -x "$installed/Contents/MacOS/BassDeamon"
+          pkgutil --pkg-info audio.guybiorg.bassdeamon.vst3
+          codesign --verify --strict "$installed"
+          sudo touch "$installed/Contents/old-version-test"
+          sudo installer -pkg "${packages[0]}" -target /
+          test ! -e "$installed/Contents/old-version-test"
+          codesign --verify --strict "$installed"
+          attributes="$(xattr -r "$installed")"
+          [[ "$attributes" != *com.apple.quarantine* ]]
+          digest="$(shasum -a 256 "$installed/Contents/MacOS/BassDeamon" | cut -d ' ' -f1)"
+          test "$digest" = "$(cat VST3-SHA256.txt)"
+      - name: Load the installed VST3 in a native external host
+        run: |
+          curl --fail --location --retry 3 --retry-all-errors --connect-timeout 15 --max-time 90 \
+            https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_macOS.zip -o pluginval.zip
+          test "$(shasum -a 256 pluginval.zip | cut -d ' ' -f1)" = 3c4c533bda0c5059eea3ddaea752d757ee2025041f0f47e6bcb0e87f6082b29f
+          ditto -x -k pluginval.zip validator
+          arch -${{ matrix.arch }} validator/pluginval.app/Contents/MacOS/pluginval \
+            --strictness-level 8 --timeout-ms 60000 --validate /Library/Audio/Plug-Ins/VST3/BassDeamon.vst3 | tee pluginval-results.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: BassDeamon-pluginval-${{ matrix.arch }}
+          path: pluginval-results.txt

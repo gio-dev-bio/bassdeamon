@@ -101,7 +101,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout BassDeamonProcessor::layout(
     boolean("subMono.on", "Sub Mono active", false);
     continuous("subMono.hz", "Sub Mono frequency (Hz)", 40, 250, 120);
     boolean("duck.on", "Duck active", false);
-    continuous("duck.amount", "Duck amount (dB)", 0, 18, 3);
+    continuous("duck.amount", "Duck amount (dB)", 0, bassdeamon::maxDuckDepthDb, 3);
     continuous("duck.attack", "Duck attack (ms)", 0, 20, 1.5f);
     continuous("duck.release", "Duck release (ms)", 20, 350, 65);
     choice("duck.timing","Duck release timing",{"MS","SYNC"},0);

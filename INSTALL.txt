@@ -1,14 +1,9 @@
-BASSDEAMON 1.0.15 — VST3 macOS Universal (Intel e Apple Silicon)
+BASSDEAMON 1.0.16 — VST3 macOS Universal (Intel e Apple Silicon)
 
 1. Chiudi Cubase.
-2. Estrai tutto lo ZIP e fai doppio clic su Installa_Aggiorna.command.
-   Se Finder non apre il file .command, apri Terminale, digita
-   /bin/bash seguito da uno spazio, trascina Installa_Aggiorna.command
-   nella finestra e premi Invio.
-3. Digita la password amministratore quando sudo la richiede.
-   Durante la digitazione non appaiono caratteri. Lo script sostituisce
-   automaticamente BassDeamon.vst3 in /Library/Audio/Plug-Ins/VST3,
-   poi rimuove la quarantena da quella copia.
+2. Apri BassDeamon-1.0.16-macOS-Universal.pkg e segui Installer.
+3. Autorizza l'installazione come amministratore quando macOS lo chiede.
+   Installer aggiorna BassDeamon.vst3 in /Library/Audio/Plug-Ins/VST3.
 4. Riapri Cubase. Se il plugin è nella Blocklist:
    Studio > VST Plug-in Manager > Blocklist > BassDeamon > Riattiva.
 5. Inserisci BassDeamon sul canale BASSO. Attiva il suo sidechain in Cubase

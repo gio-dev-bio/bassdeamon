@@ -27,6 +27,7 @@ inline double noteMilliseconds(int note,double bpm) noexcept {
 }
 struct AgcSettings { bool enabled = false, locked = false; };
 enum class UnmaskStereoMode { stereo, mid, side };
+inline constexpr double maxDuckDepthDb = 24.;
 
 inline double phaseDegreesAtReference(double degrees,double fromHz,double toHz,double sr) noexcept {
     if(std::abs(degrees)<1e-9)return 0;
@@ -417,7 +418,7 @@ public:
         duckPunchPole=std::exp(-2*pi*800/sampleRate);
         duckModeInitialised = false;
         duckBassBands={};duckKickBands={};
-        duckShelf = {}; duckShelfHz = 0;
+        duckShelf = {}; deepDuckShelf = {}; duckShelfHz = 0;
         duckBandEnvelope.fill(0);duckBandReduction.fill(0);
         subMono = {}; subMonoMix.reset(0); subMonoCutoff = 0;
         monitorMix.reset(0);
@@ -500,7 +501,7 @@ public:
         meters.duckReductionDb = 0;
         duckModeInitialised = false;
         duckBassBands={};duckKickBands={};
-        duckShelf = {}; duckShelfHz = 0;
+        duckShelf = {}; deepDuckShelf = {}; duckShelfHz = 0;
         duckBandEnvelope.fill(0);duckBandReduction.fill(0);
         subMono.clear();
         bassE.fill(0); kickE.fill(0); focusBassE.fill(0);
@@ -649,9 +650,9 @@ public:
         else if (subMonoCutoff == 0) subMonoCutoff = subMonoTarget;
         const bool monitor = match || !monitorMix.finished() || monitorMix.value() != 0 || !monitorGain.finished() || monitorGain.value() != 1 || !dryMonitorGain.finished();
         const bool duckEnabled = s.duck && s.active && !(s.tube.enabled && s.tube.audition) && kick && kickChannels > 0;
-        constexpr double maxDuckDepth = 18.;
-        const double minimumDuckGain = gain(-maxDuckDepth);
-        const double duckDepth = duckEnabled ? std::clamp(s.duckAmountDb,0.,maxDuckDepth) : 0.;
+        const double legacyShelfGain = gain(-18.);
+        const double deepShelfGain = gain(-maxDuckDepthDb);
+        const double duckDepth = duckEnabled ? std::clamp(s.duckAmountDb,0.,maxDuckDepthDb) : 0.;
         const double duckBandTarget = s.duckMultiband ? 1 : 0;
         if (!duckModeInitialised) {
             duckBandMix.reset(duckBandTarget);
@@ -663,11 +664,15 @@ public:
             || std::any_of(duckBandReduction.begin(),duckBandReduction.end(),[](double v){return v>0;});
         const bool runDuckShelf = runDuck && lowBand && (s.duckMultiband || duckBandMix.value() > 0);
         const double duckShelfTarget = std::clamp(s.duckLowHz, 60., 250.);
+        const auto tuneDuckShelves = [&] {
+            for (auto& filter : duckShelf) filter.lowShelf(duckShelfHz, legacyShelfGain, sampleRate);
+            for (auto& filter : deepDuckShelf) filter.lowShelf(duckShelfHz, deepShelfGain, sampleRate);
+        };
         if (runDuckShelf && duckShelfHz == 0) {
             duckShelfHz = duckShelfTarget;
-            for (auto& filter : duckShelf) filter.lowShelf(duckShelfHz, minimumDuckGain, sampleRate);
+            tuneDuckShelves();
         } else if (!runDuckShelf && duckShelfHz != 0) {
-            duckShelf = {}; duckShelfHz = 0;
+            duckShelf = {}; deepDuckShelf = {}; duckShelfHz = 0;
         }
         const double duckAttack = runDuck ? pole(std::clamp(s.duckAttackMs,0.,20.),sampleRate) : 0.;
         const double duckReleaseMs = s.duckSync ? noteMilliseconds(s.duckReleaseNote,bpm)
@@ -749,7 +754,7 @@ public:
                 if (runDuckShelf && duckShelfHz != duckShelfTarget) {
                     duckShelfHz = follow(duckShelfHz, duckShelfTarget, filterParameterA);
                     if (std::abs(duckShelfHz - duckShelfTarget) < .01) duckShelfHz = duckShelfTarget;
-                    for (auto& filter : duckShelf) filter.lowShelf(duckShelfHz, minimumDuckGain, sampleRate);
+                    tuneDuckShelves();
                 }
                 unmaskKeySpanDb = s.unmaskDirect ? unmaskKeySpan(kickHeld) : 30.;
                 if (!s.glueLocked && updateGlueReference) {
@@ -922,12 +927,16 @@ public:
                 const double duckGain=gain(-duckReduction);
                 displayedDuckReduction=(lowBand?1:1-bandMix)*duckReduction;
                 if (bandMix>0 && lowBand) {
-                    // Interpolate the shelf in linear gain so the low end
-                    // follows the reduction and the dry path is exact at 0 dB.
-                    const double shelfMix = bandMix * (1 - duckGain) / (1 - minimumDuckGain);
+                    // Preserve the existing shelf through 18 dB and blend into
+                    // the deeper shelf as the envelope reaches 24 dB.
+                    const double shelfMix = bandMix * std::min((1 - duckGain) / (1 - legacyShelfGain), 1.);
+                    const double deepMix = bandMix * std::max((legacyShelfGain - duckGain) /
+                                                                 (legacyShelfGain - deepShelfGain), 0.);
                     for (int c=0;c<channels;++c) {
                         const double filtered = duckShelf[c].tick(x[c]);
-                        x[c] += (1 - bandMix) * x[c] * (duckGain - 1) + shelfMix * (filtered - x[c]);
+                        const double deep = deepDuckShelf[c].tick(x[c]);
+                        x[c] += (1 - bandMix) * x[c] * (duckGain - 1)
+                              + shelfMix * (filtered - x[c]) + deepMix * (deep - filtered);
                     }
                 } else if (bandMix>0) {
                     const auto left=duckKickBands.split(k[0],0,duckBodyPole,duckPunchPole);
@@ -1379,6 +1388,7 @@ private:
     double duckBodyPole=0,duckPunchPole=0;
     DuckBands duckBassBands,duckKickBands;
     std::array<Biquad,2> duckShelf{};
+    std::array<Biquad,2> deepDuckShelf{};
     double duckShelfHz = 0;
     std::array<double,3> duckBandEnvelope{},duckBandReduction{};
     Ramp duckBandMix;

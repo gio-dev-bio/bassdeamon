@@ -5,12 +5,114 @@
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <stdexcept>
 #include <string>
 
 using bassdeamon::Engine;
 using bassdeamon::Settings;
 constexpr double pi = bassdeamon::pi;
 #include "SignalFixtures.h"
+
+namespace {
+std::complex<double> noiseBin(const std::vector<float>& samples, int rate, double frequency) {
+    std::complex<double> component{};
+    for (int i = 0; i < rate; ++i) {
+        const double angle = -2 * pi * frequency * i / rate;
+        component += double(samples[rate + i]) * std::complex<double>(std::cos(angle), std::sin(angle));
+    }
+    return component;
+}
+
+void calibrateWithWhiteNoise() {
+    const auto require = [](bool ok, const char* error) {
+        if (!ok) throw std::runtime_error(error);
+    };
+    for (int rate : {44100, 48000, 96000, 192000}) {
+        auto noise = makeSignal("white", rate, 2 * rate).l;
+        // Repeat the same period so the second one measures the settled response.
+        std::copy_n(noise.begin(), rate, noise.begin() + rate);
+        std::vector<float> kick(noise.size());
+        for (size_t i = 0; i < kick.size(); ++i)
+            kick[i] = float(.018 * std::sin(2 * pi * 55 * double(i) / rate));
+        const auto process = [&](Settings settings, const std::vector<float>* key, int block) {
+            Engine engine;
+            engine.prepare(rate);
+            auto wet = noise;
+            for (size_t i = 0; i < wet.size(); i += size_t(block)) {
+                float* bass[]{wet.data() + i};
+                const float* sidechain[]{key ? key->data() + i : nullptr};
+                engine.process(bass, 1, key ? sidechain : nullptr, key ? 1 : 0,
+                               int(std::min(size_t(block), wet.size() - i)), settings, 120);
+            }
+            require(std::all_of(wet.begin(), wet.end(), [](float x) { return std::isfinite(x); }),
+                    "Nonfinite output on white noise");
+            return wet;
+        };
+        const auto response = [&](const std::vector<float>& wet, double hz) {
+            return bassdeamon::db(std::abs(noiseBin(wet, rate, hz) / noiseBin(noise, rate, hz)));
+        };
+        Settings neutral;
+        neutral.glue = neutral.phase = neutral.unmask = false;
+        auto duck = neutral;
+        duck.duck = true;
+        duck.duckAmountDb = 24;
+        duck.duckAttackMs = 0;
+        const auto full = process(duck, &kick, 127);
+        for (int i = rate; i < 2 * rate; ++i)
+            require(std::abs(full[i] - noise[i] * bassdeamon::gain(-24)) < 1e-7,
+                    "Full Band Duck is not a calibrated -24 dB on broadband input");
+        auto quietNoise = noise;
+        for (auto& x : quietNoise) x *= .015f; // -50.5 dBFS peak, below the Duck gate.
+        require(process(duck, &quietNoise, 127) == noise, "Sub-gate noise triggered Duck");
+        duck.duckMultiband = true;
+        duck.duckLowHz = 110;
+        const auto low = process(duck, &kick, 127);
+        require(low == process(duck, &kick, 1024), "Low Band response depends on buffer length");
+        require(process(duck, nullptr, 127) == noise, "Low Band changed audio with no sidechain");
+        const auto subDb = response(low, 25);
+        const auto bassDb = response(low, 55);
+        const auto cutoffDb = response(low, 110);
+        const auto trebleDb = response(low, 2200);
+        require(subDb < -23.5 && bassDb < -20 && std::abs(cutoffDb + 12) < .15 && std::abs(trebleDb) < .03,
+                "Low Band Duck frequency response is out of calibration");
+
+        auto eq = neutral;
+        eq.kickEqEnabled = true;
+        eq.kickEqFrequency = 55;
+        eq.kickEqCut = 4;
+        const auto eqNoise = process(eq, nullptr, 127);
+        const auto eqCentreDb = response(eqNoise, 55);
+        require(std::abs(eqCentreDb + 4) < .1 && std::abs(response(eqNoise, 2200)) < .03,
+                "Kick EQ response varies on broadband input");
+
+        auto phase = neutral;
+        phase.phase = true;
+        phase.phaseAngle = 180;
+        phase.phaseReference = 75;
+        const auto rotated = process(phase, nullptr, 127);
+        require(std::abs(response(rotated, 75)) < .15 && std::abs(response(rotated, 2200)) < .03,
+                "Phase rotation changed broadband level after settling");
+
+        auto chain = duck;
+        chain.glue = chain.phase = chain.tube.enabled = chain.unmask = chain.kickEqEnabled = true;
+        chain.kickEqFrequency = 55;
+        chain.kickEqCut = 4;
+        chain.phaseAngle = 90;
+        chain.delayMs = .25;
+        chain.unmaskDirect = true;
+        chain.kickReferenceHz = 55;
+        chain.tube.driveDb = 18;
+        chain.tube.amount = 1;
+        require(process(chain, &kick, 127) == process(chain, &kick, 1024),
+                "Full processing chain changed with host buffer length on white noise");
+
+        std::cout << "White noise " << rate << " Hz: Full Band " << response(full, 55)
+                  << " dB; Low Band 25/55/110/2200 Hz " << subDb << '/' << bassDb << '/'
+                  << cutoffDb << '/' << trebleDb << " dB; Kick EQ " << eqCentreDb << " dB\n";
+    }
+}
+}
+
 Signal render(const Signal& in,int sr,int block,const std::string& mode,bool variable=false) {
     Engine e;e.prepare(sr);Settings s;
     s.glue=s.phase=s.unmask=false;
@@ -47,6 +149,12 @@ Signal render(const Signal& in,int sr,int block,const std::string& mode,bool var
 }
 bool equalBits(float a,float b){return std::memcmp(&a,&b,sizeof(a))==0;}
 int main(int argc,char** argv) {
+    try {
+        calibrateWithWhiteNoise();
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
     const std::filesystem::path root=argc>1?argv[1]:"signal-results";std::filesystem::create_directories(root);
     std::ofstream csv(root/"signals.csv");csv<<"test,signal,sample_rate,buffer,samples,nonfinite,max_error,rms_error,bit_differences,peak,post_silence_peak\n";
     csv.precision(12);int failures=0,cases=0;

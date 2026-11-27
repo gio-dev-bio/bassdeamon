@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include <cstring>
+#include <iostream>
 #include <stdexcept>
 
 namespace {
@@ -13,6 +14,48 @@ int pluginSignalTests(const std::string& path) {
     std::ofstream csv(root/"plugin_bypass.csv");
     csv<<"bypass,signal,sample_rate,channels,buffer,samples,bit_differences,max_error,late_max_error\n";csv.precision(12);
     int failures=0;
+    {
+        constexpr int rate = 44100, block = 127;
+        BassDeamonProcessor p;
+        auto layout = p.getBusesLayout();
+        layout.inputBuses.set(1, juce::AudioChannelSet::stereo());
+        if (!p.setBusesLayout(layout)) throw std::runtime_error("Stereo sidechain layout rejected");
+        parameter(p, "glue.on", 0);
+        parameter(p, "unmask.on", 0);
+        parameter(p, "duck.on", 1);
+        parameter(p, "duck.attack", 0);
+        parameter(p, "duck.amount", 24);
+        p.prepareToPlay(rate, block);
+        p.analysisQueue.enabled.store(true);
+        auto in = makeSignal("white", rate, 8 * block);
+        juce::AudioBuffer<float> buffer(4, block);
+        juce::MidiBuffer midi;
+        double error = 0;
+        for (int first = 0; first < 8 * block; first += block) {
+            buffer.copyFrom(0, 0, in.l.data() + first, block);
+            buffer.copyFrom(1, 0, in.r.data() + first, block);
+            buffer.clear(2, 0, block);
+            for (int i = 0; i < block; ++i) {
+                const double time = double(first + i) / rate;
+                buffer.setSample(3, i, float(.02 * std::exp(-time / .035) * std::sin(2 * signalPi * 55 * time)));
+            }
+            p.processBlock(buffer, midi);
+            for (int i = 0; i < block; ++i) {
+                bassdeamon::AnalysisFrame frame;
+                if (!p.analysisQueue.pop(frame)) throw std::runtime_error("Missing white noise POST sample");
+                const auto left = buffer.getSample(0, i), right = buffer.getSample(1, i);
+                if (frame.post[0] != left || frame.post[1] != right)
+                    throw std::runtime_error("White noise POST view differs from the audio output");
+                if (first + i < int(rate * .002)) continue;
+                error = std::max({error, std::abs(left - in.l[first + i] * bassdeamon::gain(-24)),
+                                       std::abs(right - in.r[first + i] * bassdeamon::gain(-24))});
+            }
+        }
+        if (error > 1e-6 || std::abs(p.duckReduction.load() - 24) > .01f || p.getLatencySamples() != 0) {
+            std::cerr << "White noise processor Duck or latency out of calibration. Maximum error " << error << '\n';
+            ++failures;
+        }
+    }
     for(int sr:{44100,48000,96000})for(int channels:{1,2})for(int block:{1,17,64,127,512,2048}) {
         BassDeamonProcessor p;auto layout=p.getBusesLayout();
         layout.inputBuses.set(0,channels==1?juce::AudioChannelSet::mono():juce::AudioChannelSet::stereo());layout.outputBuses.set(0,layout.inputBuses[0]);
