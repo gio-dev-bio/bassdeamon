@@ -88,15 +88,23 @@ public:
             double down=0;
             for(size_t phase=0;phase<ratio;++phase){
                 double up=0;
-                for(size_t i=phase,j=0;i<window;i+=ratio,++j)
-                    up+=ratio*coeff[i]*state.input[(state.inHead+inputSize-j)%inputSize];
+                size_t inputIndex=state.inHead;
+                for(size_t i=phase;i<window;i+=ratio){
+                    up+=ratio*coeff[i]*state.input[inputIndex];
+                    inputIndex=inputIndex==0?inputSize-1:inputIndex-1;
+                }
                 const double curved=(std::tanh(drive*up+bias)-offset)/normal;
                 state.output[state.outHead]=curved-up;
-                if(phase==0)for(size_t j=0;j<window;++j)
-                    down+=coeff[j]*state.output[(state.outHead+window-j)%window];
-                state.outHead=(state.outHead+1)%window;
+                if(phase==0){
+                    size_t outputIndex=state.outHead;
+                    for(size_t j=0;j<window;++j){
+                        down+=coeff[j]*state.output[outputIndex];
+                        outputIndex=outputIndex==0?window-1:outputIndex-1;
+                    }
+                }
+                if(++state.outHead==window)state.outHead=0;
             }
-            state.inHead=(state.inHead+1)%inputSize;
+            if(++state.inHead==inputSize)state.inHead=0;
             state.hp1=(1-highPole)*down+highPole*state.hp1;double added=down-state.hp1;
             state.hp2=(1-highPole)*added+highPole*state.hp2;added-=state.hp2;
             state.tone=(1-tonePole)*added+tonePole*state.tone;added=amount*state.tone;

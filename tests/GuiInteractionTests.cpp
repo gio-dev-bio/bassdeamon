@@ -675,6 +675,16 @@ int interactionTests(){
                "A pending Phase Learn result overwrote the recalled state");
         std::cout << "PASS state recall supersedes queued and unapplied Phase Learn\n";
     }
+    host.playing=false;
+    buffer.clear();p.processBlock(buffer,midi);
+    editor->learn.onClick();
+    editor->kickEqLearn.onClick();
+    set("global.on",0);
+    set("global.on",1);
+    host.playing=true;
+    p.processBlock(buffer,midi);
+    ensure(p.learnStatus.load()==0 && p.kickEqStatus.load()==0,
+           "A queued Phase or Kick EQ Learn restarted after power was switched off while stopped");
     ensure(editor->face.getComponentAt(editor->kickEqLearn.getBounds().getCentre())==&editor->kickEqLearn,
            "Kick EQ Learn hit target covered");
     const auto captureKick = [&](bool hasKick) {
@@ -714,6 +724,21 @@ int interactionTests(){
     host.playing=false;
     buffer.clear();p.processBlock(buffer,midi);
     ensure(p.autoMixState()==BassDeamonProcessor::AutoMixState::armed, "Auto Mix captured stopped transport");
+    editor->autoCancel.onClick();
+    ensure(p.autoMixState()==BassDeamonProcessor::AutoMixState::idle,
+           "Cancelling an armed Auto Mix stalled without another audio callback");
+    editor->autoMixButton.onClick();
+    editor->autoScan.onClick();
+    host.playing=true;
+    p.processBlock(buffer,midi);
+    ensure(p.autoMixState()==BassDeamonProcessor::AutoMixState::recording && p.autoMixProgress.load()>0,
+           "Auto Mix could not start a fresh recording after cancellation");
+    host.playing=false;
+    editor->autoCancel.onClick();
+    ensure(p.autoMixState()==BassDeamonProcessor::AutoMixState::idle,
+           "Cancelling an interrupted recording stalled without an audio callback");
+    editor->autoMixButton.onClick();
+    editor->autoScan.onClick();
     host.playing=true;host.bpm=120;
     set("phase.on",0);set("kickEq.on",0);set("kickEq.frequency",0);set("unmask.track",1);
     for (int pos=0;pos<8*48000;pos+=256) {

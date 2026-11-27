@@ -72,8 +72,11 @@ public:
         learnStatus.store(7);
         phaseLearnRequest.store(generation);
     }
-    enum class AutoMixState { idle, armed, recording, captured, analyzing, ready };
-    AutoMixState autoMixState() const noexcept { return autoState.load(std::memory_order_acquire); }
+    enum class AutoMixState { idle, armed, recording, writing, captured, analyzing, ready };
+    AutoMixState autoMixState() const noexcept {
+        const auto state=autoState.load(std::memory_order_acquire);
+        return state==AutoMixState::writing ? AutoMixState::recording : state;
+    }
     void startAutoMix(int bars);
     void cancelAutoMix() noexcept;
     void applyAutoMix();
@@ -109,11 +112,12 @@ private:
     static juce::AudioProcessorValueTreeState::ParameterLayout layout();
     bassdeamon::Settings readSettings(bool proposal = false) const noexcept;
     void timerCallback() override;
-    void parameterValueChanged(int,float) override { invalidatePhaseCheck(); }
+    void parameterValueChanged(int,float) override;
     void parameterGestureChanged(int,bool starting) override;
     void publishMeters() noexcept;
     void captureAutoMix(const juce::AudioBuffer<float>& bass, const juce::AudioBuffer<float>& kick,
                         bool playing, double bpm, double beatsPerBar, const bassdeamon::Settings& settings);
+    void releaseCancelledAutoMixCapture() noexcept;
     void updateAutoMix();
     bassdeamon::Settings auditionSettings(bassdeamon::Settings settings) const noexcept;
     std::atomic<AutoMixState> autoState{AutoMixState::idle};
@@ -144,7 +148,9 @@ private:
     std::atomic<unsigned> kickEqGeneration{0};
     unsigned captureGeneration = 0; // published with CaptureState::ready
     float captureStartFrequency = 0;
+    int powerParameterIndex = -1;
     std::array<std::atomic<float>*,parameterCount> raw{};
+    void discardKickEqLearn() noexcept;
     void discardPhaseLearn() noexcept;
     std::atomic<uint64_t> phaseLearnGeneration{0}, phaseLearnRequest{0}, phaseLearnResult{0};
     uint64_t activePhaseLearn=0;

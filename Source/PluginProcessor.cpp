@@ -27,6 +27,7 @@ BassDeamonProcessor::BassDeamonProcessor()
     for (auto& v : spectrumBass) v.store(-120);
     for (auto& v : spectrumKick) v.store(-120);
     parameters.copyState();undoManager.clearUndoHistory();
+    powerParameterIndex=parameters.getParameter("global.on")->getParameterIndex();
     for(auto* parameter:getParameters())parameter->addListener(this);
     startTimerHz(30);
 }
@@ -252,7 +253,14 @@ void BassDeamonProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     const auto visualRevision=phaseCheckRevision();
     auto settings=readSettings();
     settings.pausePhaseLearn = !transportAllowsLearn;
-    if(!settings.active){engine.cancelLearn();wasLearning=false;learnStatus.store(0);phaseLearnResult.store(0);}
+    if (!settings.active || (wasLearning && activePhaseLearn!=phaseLearnGeneration.load())) {
+        engine.cancelLearn();
+        wasLearning=false;
+    }
+    if (!settings.active) {
+        learnStatus.store(0);
+        phaseLearnResult.store(0);
+    }
     const float* kick[2]{nullptr, nullptr};
     const int sideChannels = side.getNumChannels();
     const auto phaseRequest=autoAudition.load()==0 && transportAllowsLearn ? phaseLearnRequest.exchange(0) : 0;
@@ -371,20 +379,20 @@ void BassDeamonProcessor::processBlockBypassed(juce::AudioBuffer<float>&, juce::
     hostBypassed.store(true,std::memory_order_release);
     invalidatePhaseCheck();
     cancelAutoMix();
-    const auto state=autoMixState();
-    if (state==AutoMixState::armed || state==AutoMixState::recording)
-        autoState.store(AutoMixState::idle,std::memory_order_release);
     discardPhaseLearn();
-    kickEqLearnRequested.store(false);
-    kickEqGeneration.fetch_add(1);
+    discardKickEqLearn();
     if (kickEqCaptureState.load(std::memory_order_relaxed)==CaptureState::recording)
         kickEqCaptureState.store(CaptureState::idle,std::memory_order_release);
-    kickEqStatus.store(0);
     duckReduction.store(0);
     duckMeterPeak.store(0);
     glueReduction.store(0);
     unmaskReduction.store(0);
     // Matching input/output layouts: the host-bypassed bass is bit-identical.
+}
+void BassDeamonProcessor::discardKickEqLearn() noexcept {
+    kickEqLearnRequested.store(false);
+    kickEqGeneration.fetch_add(1);
+    kickEqStatus.store(0);
 }
 void BassDeamonProcessor::discardPhaseLearn() noexcept {
     phaseLearnGeneration.fetch_add(1);
@@ -431,7 +439,7 @@ void BassDeamonProcessor::timerCallback() {
     updateAutoMix();
     if (kickEqCaptureState.load(std::memory_order_acquire) == CaptureState::ready) {
         const double hz = kickEqCapture.frequency();
-        const bool current = captureGeneration == kickEqGeneration.load() &&
+        const bool current = raw[18]->load()>.5f && captureGeneration == kickEqGeneration.load() &&
             captureStartFrequency == raw[53]->load();
         if (current && hz > 0) {
             undoManager.beginNewTransaction("Learn kick frequency");
@@ -494,24 +502,29 @@ void BassDeamonProcessor::cancelAutoMix() noexcept {
     balancePreviewActive.store(false);
     autoCancelled.store(true, std::memory_order_release);
     autoAudition.store(0, std::memory_order_release);
+    releaseCancelledAutoMixCapture();
+}
+
+void BassDeamonProcessor::releaseCancelledAutoMixCapture() noexcept {
+    auto current=autoState.load(std::memory_order_acquire);
+    // The audio callback owns the buffer only while writing a block.
+    // A cancelled capture can return to idle between callbacks.
+    while (current==AutoMixState::armed || current==AutoMixState::recording) {
+        if (autoState.compare_exchange_weak(current,AutoMixState::idle,std::memory_order_acq_rel)) return;
+    }
 }
 
 void BassDeamonProcessor::captureAutoMix(const juce::AudioBuffer<float>& bass, const juce::AudioBuffer<float>& kick,
                                          bool playing, double bpm, double beatsPerBar, const bassdeamon::Settings& settings) {
-    auto state = autoMixState();
+    auto state = autoState.load(std::memory_order_acquire);
     if (state != AutoMixState::armed && state != AutoMixState::recording) return;
+    if (!playing || !settings.active || bass.getNumChannels() == 0 || bass.getNumSamples() == 0) return;
+    if (!autoState.compare_exchange_strong(state,AutoMixState::writing,std::memory_order_acq_rel)) return;
     if (autoCancelled.load(std::memory_order_acquire)) {
-        if (state == AutoMixState::recording)
-            autoState.store(AutoMixState::idle, std::memory_order_release);
+        autoState.store(AutoMixState::idle,std::memory_order_release);
         return;
     }
-    if (!playing || !settings.active || bass.getNumChannels() == 0 || bass.getNumSamples() == 0) return;
     if (state == AutoMixState::armed) {
-        if (!autoState.compare_exchange_strong(state, AutoMixState::recording)) return;
-        if (autoCancelled.load(std::memory_order_acquire)) {
-            autoState.store(AutoMixState::idle, std::memory_order_release);
-            return;
-        }
         autoBase = settings;
         autoRuntime = engine.runtimeState();
         for (size_t i = 0; i < ids.size(); ++i) autoOriginal[i] = raw[i]->load(std::memory_order_relaxed);
@@ -539,10 +552,13 @@ void BassDeamonProcessor::captureAutoMix(const juce::AudioBuffer<float>& bass, c
     }
     autoCount += count;
     autoMixProgress.store(float(autoCount) / float(autoTarget), std::memory_order_relaxed);
-    if (autoCount == autoTarget) autoState.store(AutoMixState::captured, std::memory_order_release);
+    const auto next=autoCancelled.load(std::memory_order_acquire) ? AutoMixState::idle
+        : autoCount==autoTarget ? AutoMixState::captured : AutoMixState::recording;
+    autoState.store(next,std::memory_order_release);
 }
 
 void BassDeamonProcessor::updateAutoMix() {
+    if (autoCancelled.load(std::memory_order_acquire)) releaseCancelledAutoMixCapture();
     const auto state = autoMixState();
     if (state == AutoMixState::idle) {
         if (!autoAudio.empty()) std::vector<bassdeamon::AutoMixFrame>().swap(autoAudio);
@@ -664,9 +680,7 @@ void BassDeamonProcessor::setStateInformation(const void* data, int bytes) {
     if (auto xml = getXmlFromBinary(data, bytes)) {
         if (xml->hasTagName(parameters.state.getType()) && xml->getIntAttribute("schemaVersion", 1) <= 12) {
             discardPhaseLearn();
-            kickEqGeneration.fetch_add(1);
-            kickEqLearnRequested.store(false);
-            kickEqStatus.store(0);
+            discardKickEqLearn();
             if (xml->getIntAttribute("schemaVersion", 1) < 8) {
                 for (size_t i = 52; i < ids.size(); ++i) {
                     auto* parameter = parameters.getParameter(ids[i]);
@@ -774,9 +788,7 @@ void BassDeamonProcessor::loadStartingPoint(int preset) {
     cancelAutoMix();
     jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
     discardPhaseLearn();
-    kickEqGeneration.fetch_add(1);
-    kickEqLearnRequested.store(false);
-    kickEqStatus.store(0);
+    discardKickEqLearn();
     refreshHistory();undoManager.beginNewTransaction("Starting point");
     for (const auto* id : ids) {
         auto* p = parameters.getParameter(id);
@@ -802,6 +814,17 @@ void BassDeamonProcessor::refreshHistory(){
 }
 bool BassDeamonProcessor::undoEdit(){refreshHistory();return undoManager.undo();}
 bool BassDeamonProcessor::redoEdit(){refreshHistory();return undoManager.redo();}
+
+void BassDeamonProcessor::parameterValueChanged(int index,float value) {
+    invalidatePhaseCheck();
+    // The host may stop invoking processBlock while the transport is idle.
+    // Cancel queued analyses when Power changes, even between callbacks.
+    if (index==powerParameterIndex && value<.5f) {
+        discardPhaseLearn();
+        discardKickEqLearn();
+        cancelAutoMix();
+    }
+}
 
 void BassDeamonProcessor::parameterGestureChanged(int,bool starting){
     // Flush UI gestures before another control starts a transaction, even if

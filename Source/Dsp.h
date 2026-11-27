@@ -831,8 +831,9 @@ public:
                 if (mix < 1e-6 || !available) cfg.enabled = false;
                 const double g = agc[static_cast<size_t>(module)].tick(in, out, cfg, budget);
                 const double applied = 1 + mix * (g - 1);
-                budget -= std::max(0.0, db(applied));
-                meters.agcDb[static_cast<size_t>(module)] = db(applied);
+                const double appliedDb = applied == 1 ? 0 : db(applied);
+                budget -= std::max(0.0, appliedDb);
+                meters.agcDb[static_cast<size_t>(module)] = appliedDb;
                 return applied;
             };
             glueGain = 1 + glueMix * (gain(-glueReduction) - 1);
@@ -910,7 +911,7 @@ public:
             const double learnedTubeGain=tubeAgc.tick(tubeInput,power(x,channels),tubeCfg,budget);
             const double tubeGain=1+tube.wetMix()*(learnedTubeGain-1);
             if(tubeGain!=1)for(auto& v:x)v*=tubeGain;
-            meters.tubeAgcDb=db(tubeGain);budget-=std::max(0.0,meters.tubeAgcDb);
+            meters.tubeAgcDb=tubeGain==1?0:db(tubeGain);budget-=std::max(0.0,meters.tubeAgcDb);
             if (runDuck) {
                 if (duckDepth > 0)
                     duckEnvelope = std::max(std::max(std::abs(k[0]),std::abs(k[1])),
