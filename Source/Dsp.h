@@ -28,6 +28,15 @@ inline double noteMilliseconds(int note,double bpm) noexcept {
 struct AgcSettings { bool enabled = false, locked = false; };
 enum class UnmaskStereoMode { stereo, mid, side };
 inline constexpr double maxDuckDepthDb = 24.;
+inline constexpr double defaultPeakDuckCeilingDb = -6.;
+
+// Reserve room for either polarity of the key. If the bass alone exceeds the
+// ceiling, the key may consume that existing peak budget without raising it.
+inline double peakDuckGain(double bass, double kick, double ceiling) noexcept {
+    const double level = std::abs(bass);
+    const double remaining = std::max(0., std::max(ceiling, level) - std::abs(kick));
+    return remaining < level ? remaining / level : 1.;
+}
 
 inline double phaseDegreesAtReference(double degrees,double fromHz,double toHz,double sr) noexcept {
     if(std::abs(degrees)<1e-9)return 0;
@@ -47,6 +56,8 @@ struct Settings {
     bool duck = false, duckSync = false;
     int duckReleaseNote = 2;
     bool duckMultiband = false;
+    bool duckPeak = false;
+    double duckPeakCeilingDb = defaultPeakDuckCeilingDb;
     std::array<double,3> duckBands{1,.65,.35}; // Body, Punch, Click
     double duckLowHz = 0; // Zero retains the legacy three-band path.
     double duckAmountDb = 3, duckAttackMs = 1.5, duckReleaseMs = 65;
@@ -652,13 +663,19 @@ public:
         const bool duckEnabled = s.duck && s.active && !(s.tube.enabled && s.tube.audition) && kick && kickChannels > 0;
         const double legacyShelfGain = gain(-18.);
         const double deepShelfGain = gain(-maxDuckDepthDb);
-        const double duckDepth = duckEnabled ? std::clamp(s.duckAmountDb,0.,maxDuckDepthDb) : 0.;
+        const double peakDuckTarget = duckEnabled && s.duckPeak ? 1. : 0.;
         const double duckBandTarget = s.duckMultiband ? 1 : 0;
         if (!duckModeInitialised) {
             duckBandMix.reset(duckBandTarget);
+            duckPeakMix.reset(peakDuckTarget);
             duckModeInitialised = true;
         }
         duckBandMix.set(duckBandTarget,rampSamples);
+        duckPeakMix.set(peakDuckTarget,rampSamples);
+        const bool runPeakDuck = peakDuckTarget > 0 || !duckPeakMix.finished();
+        const double peakDuckCeiling = runPeakDuck ? gain(std::clamp(s.duckPeakCeilingDb,-36.,0.)) : 1.;
+        const bool envelopeActive = duckEnabled && (!s.duckPeak || duckPeakMix.value() < 1.);
+        const double duckDepth = envelopeActive ? std::clamp(s.duckAmountDb,0.,maxDuckDepthDb) : 0.;
         const bool lowBand = s.duckLowHz > 0;
         const bool runDuck = duckDepth > 0 || duckReduction > 0
             || std::any_of(duckBandReduction.begin(),duckBandReduction.end(),[](double v){return v>0;});
@@ -687,6 +704,7 @@ public:
             duckBandMix.reset(duckBandTarget);
         }
         double displayedDuckReduction=0, peakDuckReduction=0;
+        double displayedPeakDuckGain=1, minimumPeakDuckGain=1;
         double glueGain = 1;
         for (int n = 0; n < samples; ++n) {
             const float dryLeft=bass[0][n],dryRight=channels==2?bass[1][n]:0;
@@ -912,6 +930,9 @@ public:
             const double tubeGain=1+tube.wetMix()*(learnedTubeGain-1);
             if(tubeGain!=1)for(auto& v:x)v*=tubeGain;
             meters.tubeAgcDb=tubeGain==1?0:db(tubeGain);budget-=std::max(0.0,meters.tubeAgcDb);
+            const double peakMix = runPeakDuck ? duckPeakMix.next() : 0.;
+            std::array<double,2> duckInput;
+            if (peakMix > 0) duckInput = x;
             if (runDuck) {
                 if (duckDepth > 0)
                     duckEnvelope = std::max(std::max(std::abs(k[0]),std::abs(k[1])),
@@ -964,7 +985,24 @@ public:
                     duckBandReduction.fill(0);
                     for (auto& channel : x) channel*=duckGain;
                 }
-                peakDuckReduction=std::max(peakDuckReduction,displayedDuckReduction);
+                peakDuckReduction=std::max(peakDuckReduction,(1.-peakMix)*displayedDuckReduction);
+            }
+            if (runPeakDuck) {
+                displayedPeakDuckGain=1;
+                if (peakMix > 0) {
+                    // One shared gain preserves the stereo image, without
+                    // treating peaks on opposite sides as overlapping.
+                    const double peakGain = channels == 1
+                        ? peakDuckGain(duckInput[0],std::max(std::abs(k[0]),std::abs(k[1])),peakDuckCeiling)
+                        : std::min(peakDuckGain(duckInput[0],k[0],peakDuckCeiling),
+                                   peakDuckGain(duckInput[1],k[1],peakDuckCeiling));
+                    for (int c=0;c<channels;++c) {
+                        const double limited=duckInput[c]*peakGain;
+                        x[c] = peakMix == 1 ? limited : x[c]+peakMix*(limited-x[c]);
+                    }
+                    displayedPeakDuckGain=1.+peakMix*(peakGain-1.);
+                    minimumPeakDuckGain=std::min(minimumPeakDuckGain,displayedPeakDuckGain);
+                }
             }
             const auto beforeUnmask = x;
             const auto selectedPower = [&](const std::array<double, 2>& signal) {
@@ -1156,6 +1194,10 @@ public:
                 static_cast<double>(bass[0][n])*bass[0][n]/channels
                 + (channels == 2 ? static_cast<double>(bass[1][n])*bass[1][n]/channels : 0), energyA);
             meters.unmaskReductionDb = (s.unmaskDirect ? std::max(-directCutDb, upperCutDb) : maxCut) * unmaskMix;
+        }
+        if (runPeakDuck) {
+            displayedDuckReduction=std::max((1.-duckPeakMix.value())*displayedDuckReduction,-db(displayedPeakDuckGain));
+            peakDuckReduction=std::max(peakDuckReduction,-db(minimumPeakDuckGain));
         }
         meters.duckReductionDb = displayedDuckReduction;
         meters.duckPeakReductionDb = peakDuckReduction;
@@ -1394,7 +1436,7 @@ private:
     std::array<Biquad,2> deepDuckShelf{};
     double duckShelfHz = 0;
     std::array<double,3> duckBandEnvelope{},duckBandReduction{};
-    Ramp duckBandMix;
+    Ramp duckBandMix, duckPeakMix;
     bool duckModeInitialised = false;
     SubMono subMono;
     Ramp subMonoMix, dryMonitorGain;

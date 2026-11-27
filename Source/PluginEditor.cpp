@@ -68,7 +68,9 @@ void paintReductionMeter(juce::Graphics& g,float x,float y,float reduction,int f
     for (int i=fullScale-1;i>=0;--i) scale.lineTo(mark(float(i)));
     g.setColour(console::ink.withAlpha(.62f));
     g.strokePath(scale,juce::PathStrokeType(.8f));
-    for (int tickDb : {fullScale,fullScale == 24 ? 12 : 10,6,3,0}) {
+    const std::array<int,5> ticks=fullScale==60 ? std::array{60,36,24,12,0}
+                                              : std::array{fullScale,fullScale==24?12:10,6,3,0};
+    for (const int tickDb : ticks) {
         const auto tick=mark(float(tickDb));
         g.drawLine(tick.x,tick.y,tick.x,tick.y+4,1);
         console::text(g,juce::String(-tickDb),{tick.x-12,tick.y-11,24,10},9,console::ink,
@@ -92,7 +94,8 @@ void paintReductionMeter(juce::Graphics& g,float x,float y,float reduction,int f
     if (!raw) console::text(g,"GAIN REDUCTION",{meter.getX()+8,y+55,104,18},12,console::ink);
     const float readoutY=y+(raw?46.f:55.f);
     const float displayedDb=reduction>=.05f?-reduction:0.f;
-    console::text(g,juce::String(displayedDb,1)+" dB",{meter.getRight()-70,readoutY,61,18},12,console::ink,
+    const auto readout=reduction>=239.95f?juce::String("MUTE"):juce::String(displayedDb,1)+" dB";
+    console::text(g,readout,{meter.getRight()-70,readoutY,61,18},12,console::ink,
                   juce::Justification::centredRight);
     }
     if(raw) {
@@ -431,6 +434,9 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     face.addAndMakeVisible(phaseScopeButton);
     addSwitch("duck.on","OFF",{160,1289,62,27},"Duck the full bass signal from the existing kick sidechain.");
     addKnob("duck.amount","AMOUNT"," dB",false,{},"Maximum Duck attenuation.");
+    addSwitch("duck.peak","PEAK DUCK",{},"Reserve headroom for each kick sample with linked full-band bass gain.");
+    addKnob("duck.peakCeiling","CEILING"," dBFS",false,{},
+        "Combined peak target at the Duck stage. When the bass alone is above the ceiling, Duck prevents the kick from adding to that peak.");
     addKnob("duck.attack","ATTACK"," ms",false,{},"Duck attack, 0 to 20 ms.");
     addKnob("duck.release","RELEASE"," ms",false,{},"Duck release in milliseconds.");
     addSwitch("duck.multiband","LOW-BAND",{},"Switch between full-band and low-band ducking.");
@@ -727,6 +733,8 @@ void BassDeamonEditor::layoutMain() {
     duckAdvanced.setComponentID("view-mode");
     duckAdvanced.onClick=[this]{showDuckAdvanced=!showDuckAdvanced;refreshDisplayPage();face.repaint();};
     place("duck.amount",{482,620,144,112});
+    place("duck.peakCeiling",control("duck.amount")->getBounds());
+    place("duck.peak",{586,511,106,25});
     place("duck.multiband",{419,733,192,27});
     const auto duckField=[&](const char* id,juce::Rectangle<int> bounds) {
         auto* knob=static_cast<Knob*>(place(id,bounds));
@@ -805,13 +813,17 @@ void BassDeamonEditor::refreshDisplayPage() {
     phaseReference.setVisible(showPhaseAdvanced || checkPage);
     phaseAutoReference.setVisible(showPhaseAdvanced || checkPage);
     duckAdvanced.setToggleState(showDuckAdvanced,juce::dontSendNotification);
-    control("duck.amount")->setVisible(!showDuckAdvanced);
-    control("duck.lowHz")->setVisible(showDuckAdvanced);
-
-    control("duck.timing")->setVisible(showDuckAdvanced);
+    const bool peakDuck=processor.parameters.getRawParameterValue("duck.peak")->load()>.5f;
+    duckAdvanced.setVisible(!peakDuck);
+    control("duck.multiband")->setVisible(!peakDuck);
+    control("duck.peakCeiling")->setVisible(peakDuck);
+    control("duck.amount")->setVisible(!peakDuck && !showDuckAdvanced);
+    control("duck.lowHz")->setVisible(!peakDuck && showDuckAdvanced);
+    control("duck.attack")->setVisible(!peakDuck);
+    control("duck.timing")->setVisible(!peakDuck && showDuckAdvanced);
     const bool sync=processor.parameters.getRawParameterValue("duck.timing")->load()>.5f;
-    control("duck.release")->setVisible(!sync);
-    control("duck.releaseNote")->setVisible(sync);
+    control("duck.release")->setVisible(!peakDuck && !sync);
+    control("duck.releaseNote")->setVisible(!peakDuck && sync);
 }
 
 bool BassDeamonEditor::phaseCheckIsCurrent(const bassdeamon::PhaseCheckResult& measurement) const noexcept {
@@ -986,7 +998,8 @@ void BassDeamonEditor::paintConsole(juce::Graphics& g) {
         g.drawLine(244,626,244,721,.8f);g.drawLine(633,626,633,721,.8f);
     }
     paintReductionMeter(g,panelLeft+panelWidth*.5f,542,glueGr,20,raw);
-    paintReductionMeter(g,panelLeft+panelStride+panelWidth*.5f,542,duckGr,int(bassdeamon::maxDuckDepthDb),raw);
+    const bool peakDuck=processor.parameters.getRawParameterValue("duck.peak")->load()>.5f;
+    paintReductionMeter(g,panelLeft+panelStride+panelWidth*.5f,542,duckGr,peakDuck?60:int(bassdeamon::maxDuckDepthDb),raw);
     if (!showUnmaskAdvanced) paintReductionMeter(g,panelLeft+2*panelStride+panelWidth*.5f,542,processor.unmaskReduction.load(),24,raw);
     console::text(g,"ATTACK",{266,timingAttackY-19,100,19},12,console::muted);
     console::text(g,"RELEASE",{266,timingReleaseY-19,100,19},12,console::muted);
@@ -1007,11 +1020,13 @@ void BassDeamonEditor::paintConsole(juce::Graphics& g) {
     } else if (processor.parameters.getRawParameterValue("unmask.track")->load()>.5f) {
         console::text(g,"FOCUS "+juce::String(focus,1)+" Hz",{955,512,125,22},12,console::muted);
     }
-    console::text(g,"ATTACK",{655,timingAttackY-19,100,19},12,console::muted);
-    console::text(g,"RELEASE",{655,timingReleaseY-19,100,19},12,console::muted);
-    if (showDuckAdvanced) {
-        console::text(g,"LOW-BAND FREQUENCY",{490,timingAttackY-19,145,19},12,console::muted);
-        console::text(g,"RELEASE MODE",{490,timingReleaseY-19,128,19},12,console::muted);
+    if (!peakDuck) {
+        console::text(g,"ATTACK",{655,timingAttackY-19,100,19},12,console::muted);
+        console::text(g,"RELEASE",{655,timingReleaseY-19,100,19},12,console::muted);
+        if (showDuckAdvanced) {
+            console::text(g,"LOW-BAND FREQUENCY",{490,timingAttackY-19,145,19},12,console::muted);
+            console::text(g,"RELEASE MODE",{490,timingReleaseY-19,128,19},12,console::muted);
+        }
     }
 
 

@@ -266,7 +266,7 @@ inline AutoMixResult analyzeAutoMix(const std::vector<AutoMixFrame>& audio, doub
     };
     const auto& duck = dynamics.duck;
     result.duckTimingAvailable = duck.amountDb>0;
-    if (result.duckTimingAvailable && (!settings.duck || settings.duckAmountDb <= duck.amountDb)) {
+    if (!settings.duckPeak && result.duckTimingAvailable && (!settings.duck || settings.duckAmountDb <= duck.amountDb)) {
         propose("duck.on", settings.duck, 1);
         propose("duck.amount", settings.duckAmountDb, duck.amountDb);
         propose("duck.attack", settings.duckAttackMs, duck.attackMs);

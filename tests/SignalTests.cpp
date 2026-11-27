@@ -23,6 +23,64 @@ std::complex<double> noiseBin(const std::vector<float>& samples, int rate, doubl
     return component;
 }
 
+void verifyPeakDuck() {
+    constexpr double ceilingDb=-6;
+    const double ceiling=bassdeamon::gain(ceilingDb);
+    Settings settings;
+    settings.glue=settings.unmask=false;
+    settings.duck=settings.duckPeak=true;
+    settings.duckPeakCeilingDb=ceilingDb;
+    // The classic Duck controls are independent of the peak limit.
+    settings.duckAmountDb=0;
+    settings.duckMultiband=true;
+
+    for (const int rate : {44100,48000,96000,192000}) {
+        const auto process = [&](Signal bass,const auto* keyLeft,const auto* keyRight,int channels,int block) {
+            Engine engine;
+            engine.prepare(rate);
+            for (size_t start=0;start<bass.l.size();start+=size_t(block)) {
+                float* output[]{bass.l.data()+start,bass.r.data()+start};
+                const float* key[]{keyLeft?keyLeft->data()+start:nullptr,keyRight?keyRight->data()+start:nullptr};
+                engine.process(output,channels,keyLeft?key:nullptr,keyLeft?(keyRight?2:1):0,
+                    int(std::min(size_t(block),bass.l.size()-start)),settings,120);
+            }
+            return bass;
+        };
+        for (const std::string name : {"bass_saw","multitone","white","independent"}) {
+            auto bass=makeSignal(name,rate,4096);
+            auto keys=makeSignal("kick_bass",rate,4096);
+            for (auto& x : bass.l) x*=.55f;
+            for (auto& x : bass.r) x*=.8f;
+            std::vector<float> rightKey(keys.k.size());
+            for (size_t i=0;i<rightKey.size();++i) rightKey[i]=-keys.k[i]*.65f;
+            const auto mono=process(bass,&keys.k,&rightKey,1,127);
+            const auto stereo=process(bass,&keys.k,&rightKey,2,127);
+            const auto partitioned=process(bass,&keys.k,&rightKey,2,19);
+            const auto dry=process(bass,static_cast<const std::vector<float>*>(nullptr),&rightKey,2,63);
+            if (stereo.l!=partitioned.l || stereo.r!=partitioned.r || dry.l!=bass.l || dry.r!=bass.r)
+                throw std::runtime_error("Peak Duck depends on host block size or changes the bass without a sidechain");
+
+            for (size_t i=0;i<bass.l.size();++i) {
+                const double bassLeft=std::abs(bass.l[i]),bassRight=std::abs(bass.r[i]);
+                const double leftKey=std::abs(keys.k[i]),right=std::abs(rightKey[i]);
+                const double allowedLeft=std::max(ceiling,bassLeft),allowedRight=std::max(ceiling,bassRight);
+                const double leftRoom=std::max(0.,allowedLeft-leftKey);
+                const double rightRoom=std::max(0.,allowedRight-right);
+                const double leftGain=bassLeft>leftRoom?leftRoom/bassLeft:1.;
+                const double rightGain=bassRight>rightRoom?rightRoom/bassRight:1.;
+                const double wanted=std::min(leftGain,rightGain);
+                const double expectedMono=std::copysign(std::min(bassLeft,
+                    std::max(0.,allowedLeft-std::max(leftKey,right))),bass.l[i]);
+                if (std::abs(stereo.l[i]-wanted*bass.l[i])>1e-7 ||
+                    std::abs(stereo.r[i]-wanted*bass.r[i])>1e-7 ||
+                    std::abs(mono.l[i]-expectedMono)>1e-7)
+                    throw std::runtime_error("Peak Duck did not reserve the expected sample headroom");
+            }
+        }
+    }
+    std::cout<<"PASS Peak Duck broadband and tonal headroom, mono/stereo linking and block invariance\n";
+}
+
 void calibrateWithWhiteNoise() {
     const auto require = [](bool ok, const char* error) {
         if (!ok) throw std::runtime_error(error);
@@ -151,6 +209,7 @@ bool equalBits(float a,float b){return std::memcmp(&a,&b,sizeof(a))==0;}
 int main(int argc,char** argv) {
     try {
         calibrateWithWhiteNoise();
+        verifyPeakDuck();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
