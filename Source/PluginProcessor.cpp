@@ -129,6 +129,9 @@ void BassDeamonProcessor::prepareToPlay(double sr, int maximumBlock) {
     cpuLoad.reset(sr,std::max(1,maximumBlock));
     cancelAutoMix();
     engine.prepare(sr); setLatencySamples(0);
+    duckReduction.store(0);
+    duckMeterPeak.store(0);
+    invalidatePhaseCheck();
     kickEqGeneration.fetch_add(1);
     kickEqStatus.store(0);
     bassdeamon::Engine::RuntimeState r{};
@@ -236,6 +239,7 @@ void BassDeamonProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                 const bool keepLearn=engine.learning();
                 engine.clearHistory(keepLearn);
                 analysisInterrupted=true;
+                invalidatePhaseCheck();
                 if(!keepLearn)wasLearning=false;
             }
             wasPlaying = playing;
@@ -245,6 +249,7 @@ void BassDeamonProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     tempoFromHost.store(std::isfinite(bpm)&&bpm>=20&&bpm<=400);
     lastBlockSamples = buffer.getNumSamples();
     if (wasBypassed) { engine.clearHistory(); wasLearning = false; learnStatus.store(0); wasBypassed = false; }
+    const auto visualRevision=phaseCheckRevision();
     auto settings=readSettings();
     settings.pausePhaseLearn = !transportAllowsLearn;
     if(!settings.active){engine.cancelLearn();wasLearning=false;learnStatus.store(0);phaseLearnResult.store(0);}
@@ -309,6 +314,7 @@ void BassDeamonProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         const bool phaseScope=phaseScopeEnabled.load(std::memory_order_relaxed) && settings.active && settings.phase && sideChannels>0;
         const bool normalOutput = !settings.auditionDry && !settings.delta
             && !(settings.tube.enabled && settings.tube.audition);
+        float peakDuckReduction=0;
         for(int offset=0;offset<bass.getNumSamples();offset+=chunkSize){
             const int count=std::min(chunkSize,bass.getNumSamples()-offset);
             float* output[2]{};const float* reference[2]{};
@@ -316,18 +322,24 @@ void BassDeamonProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
             for(int c=0;c<sideChannels;++c)reference[c]=kick[c]+offset;
             const bool wetAtStart = normalOutput && engine.hasWetOutput();
             engine.process(output,channels,sideChannels>0?reference:nullptr,sideChannels,count,settings,bpm,phaseScope?phaseTap.data():nullptr);
+            peakDuckReduction=std::max(peakDuckReduction,float(engine.getMeters().duckPeakReductionDb));
             const bool wetOutput = wetAtStart && engine.hasWetOutput();
             for(int n=0;n<count;++n){bassdeamon::AnalysisFrame frame;
                 for(int c=0;c<2;++c){const int source=std::min(c,channels-1);
                     frame.pre[size_t(c)]=before[size_t(source)][size_t(n)];frame.post[size_t(c)]=output[source][n];
                     if(sideChannels>0)frame.kick[size_t(c)]=reference[std::min(c,sideChannels-1)][n];}
                 frame.phaseValid=phaseScope;
+                frame.phaseRevision=visualRevision;
                 frame.wetOutput=wetOutput;
                 if (phaseScope) frame.phase={phaseTap[n].before,phaseTap[n].after};
                 frame.beat=ppq>=0?ppq+(offset+n)*tempo.load(std::memory_order_relaxed)/(60*getSampleRate()):-1;
                 analysisQueue.push(frame);
             }
         }
+        // Keep attacks from blocks that finish between editor refreshes.
+        auto pending=duckMeterPeak.load(std::memory_order_relaxed);
+        while (peakDuckReduction>pending &&
+               !duckMeterPeak.compare_exchange_weak(pending,peakDuckReduction,std::memory_order_relaxed)) {}
     }
     if (wasLearning && !engine.learning() && activePhaseLearn==phaseLearnGeneration.load()) {
         const auto r = engine.learnResult();
@@ -357,6 +369,7 @@ void BassDeamonProcessor::processBlockBypassed(juce::AudioBuffer<float>&, juce::
     wasBypassed=true;
     analysisInterrupted=true;
     hostBypassed.store(true,std::memory_order_release);
+    invalidatePhaseCheck();
     cancelAutoMix();
     const auto state=autoMixState();
     if (state==AutoMixState::armed || state==AutoMixState::recording)
@@ -368,6 +381,7 @@ void BassDeamonProcessor::processBlockBypassed(juce::AudioBuffer<float>&, juce::
         kickEqCaptureState.store(CaptureState::idle,std::memory_order_release);
     kickEqStatus.store(0);
     duckReduction.store(0);
+    duckMeterPeak.store(0);
     glueReduction.store(0);
     unmaskReduction.store(0);
     // Matching input/output layouts: the host-bypassed bass is bit-identical.
@@ -803,6 +817,42 @@ void BassDeamonProcessor::applyBalanceTrim(float db) {
     p->beginChangeGesture();p->setValueNotifyingHost(p->convertTo0to1(std::clamp(db,-12.f,12.f)));p->endChangeGesture();
     parameters.copyState();undoManager.beginNewTransaction();
 }
+
+bool BassDeamonProcessor::canApplyPhaseAnchor() const noexcept {
+    const auto settings=readSettings();
+    return settings.phase && !displayBypassed() && getSampleRate()>0 &&
+           !settings.auditionDry && !settings.delta && !(settings.tube.enabled && settings.tube.audition) &&
+           autoAudition.load()==0 && !balancePreviewActive.load() && raw[43]->load()<.5f &&
+           phaseLearnRequest.load()==0 && phaseLearnResult.load()==0 && learnStatus.load()!=1;
+}
+
+bool BassDeamonProcessor::applyPhaseAnchor(double offsetDegrees,double referenceHz,uint32_t revision) {
+    if (!canApplyPhaseAnchor() || revision!=phaseCheckRevision() || !std::isfinite(offsetDegrees) ||
+        std::abs(offsetDegrees)<.5 || std::abs(offsetDegrees)>180 || !std::isfinite(referenceHz) ||
+        std::abs(referenceHz-phaseReferenceHz.load())>.05) return false;
+
+    const auto settings=readSettings();
+    const double rate=getSampleRate();
+    double current=bassdeamon::phaseDegreesAtReference(settings.phaseAngle,settings.phaseReference,referenceHz,rate);
+    if (settings.rotate && settings.phaseAngle==0)
+        current=bassdeamon::allPassDegrees(referenceHz,settings.rotationHz,rate);
+    const double desired=std::remainder(current-offsetDegrees,360.);
+    const double angle=bassdeamon::phaseDegreesAtReference(desired,referenceHz,settings.phaseReference,rate);
+    refreshHistory();
+    undoManager.beginNewTransaction("Phase Anchor");
+    const auto set=[&](const char* id,float value) {
+        auto* parameter=parameters.getParameter(id);
+        parameter->beginChangeGesture();
+        parameter->setValueNotifyingHost(parameter->convertTo0to1(value));
+        parameter->endChangeGesture();
+    };
+    set("phase.angle",float(angle));
+    if (settings.rotate) set("phase.rotate",0);
+    refreshHistory();
+    undoManager.beginNewTransaction();
+    return true;
+}
+
 void BassDeamonProcessor::saveBalanceReference() {
     if(autoMixState()!=AutoMixState::ready||!autoResult.balanceValid)return;
     balanceTargetSub.store(float(autoResult.balanceSubDb));balanceTargetBody.store(float(autoResult.balanceBodyDb));balanceTargetValid.store(true);

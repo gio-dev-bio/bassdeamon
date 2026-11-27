@@ -5,6 +5,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include "PhaseCheck.h"
 #include "StereoPhaseAnalysis.h"
 #include "SubMono.h"
 
@@ -14,6 +15,7 @@ struct AnalysisFrame {
     double beat=-1;
     uint64_t sequence=0;
     std::array<float,2> phase{};
+    uint32_t phaseRevision=0;
     bool phaseValid=false, wetOutput=true;
 };
 // One audio-thread producer, one editor-thread consumer. Never waits for the UI.
@@ -55,11 +57,20 @@ class BeatScope {
 public:
     static constexpr size_t size=512;
     using Wave=std::array<float,size>;
-    enum Stream : size_t { bassPre, bassPost, kick, preLeft, postLeft, preRight, postRight, preMono, postMono, phaseOff, phaseOn, streamCount };
+    enum Stream : size_t { bassPre, bassPost, kick, preLeft, postLeft, preRight, postRight, preMono, postMono,
+                           phaseOff, phaseOn, kickMono, bassPostMono, streamCount };
     std::array<Wave,streamCount> low{},high{};
     MonoCompatibility monoCheck, subMonoCheck;
     bool phaseMeasured=false;
     double phaseDelta=0, measuredPhaseHz=0;
+    PhaseCheckResult phaseCheck;
+    void setPhaseCheckEnabled(bool enabled) noexcept {
+        if (checkEnabled==enabled) return;
+        checkEnabled=enabled;
+        checkAnalyzer.reset();
+        phaseCheck={};
+        checkStartedOnBeat=false;
+    }
     void setPhaseFrequency(double hz) noexcept {
         if (hz==phaseHz) return;
         phaseHz=hz;
@@ -68,6 +79,9 @@ public:
         phaseEnergy={};
         phaseFilters={};
         for (auto& filter : phaseFilters) filter.setFrequency(hz,rate);
+        checkAnalyzer.prepare(rate,hz);
+        phaseCheck={};
+        checkStartedOnBeat=false;
     }
     void setSubFrequency(double hz) noexcept { for (auto& filter : subFilters) filter.setCutoff(hz,rate); }
     uint64_t completed=0;double milliseconds=500;
@@ -81,10 +95,12 @@ public:
         fallback=0;lastBeat=-1;cycle=-1;valid=false;
         for (auto& filter : subFilters) filter.clear();
         for (auto& filter : phaseFilters) filter.z1=filter.z2=0;
+        checkAnalyzer.reset();
+        checkStartedOnBeat=false;
         reset();
         if (!hold) {
             low={};high={};completed=0;milliseconds=500;
-            monoCheck={};subMonoCheck={};phaseMeasured=false;phaseDelta=measuredPhaseHz=0;
+            monoCheck={};subMonoCheck={};phaseCheck={};phaseMeasured=false;phaseDelta=measuredPhaseHz=0;
         }
     }
     void tick(const AnalysisFrame& f,double bpm,bool hold) noexcept {
@@ -95,7 +111,13 @@ public:
         const auto nextCycle=int64_t(std::floor(beat));const double phase=beat-std::floor(beat);
         const size_t bin=std::min(size-1,size_t(phase*size));
         if(nextCycle!=cycle){
-            if(valid&&lastBin>=size-2&&!hold){
+            const bool complete=valid&&lastBin>=size-2&&!hold;
+            if (checkEnabled) {
+                const auto measurement=checkAnalyzer.finishBeat(complete&&checkStartedOnBeat);
+                if (!hold) phaseCheck=measurement;
+                checkStartedOnBeat=bin==0;
+            }
+            if(complete){
                 low=buildingLow;high=buildingHigh;++completed;milliseconds=60000/tempo;
                 monoCheck=stereoPower.measure();
                 subMonoCheck=subPower.measure();
@@ -114,6 +136,9 @@ public:
         const float preL=f.pre[0]+f.kick[0], postL=f.post[0]+f.kick[0];
         const float preR=f.pre[1]+f.kick[1], postR=f.post[1]+f.kick[1];
         const float phaseKick=(f.kick[0]+f.kick[1])*.5f;
+        const float phaseBass=(f.post[0]+f.post[1])*.5f;
+        if (checkEnabled)
+            checkAnalyzer.add(phaseBass,phaseKick,f.phaseRevision,f.wetOutput);
         if (f.phaseValid) {
             const double off=phaseFilters[0].tick(f.phase[0]), on=phaseFilters[1].tick(f.phase[1]);
             const double k=phaseFilters[2].tick(phaseKick);
@@ -122,7 +147,8 @@ public:
             ++phaseSamples;
         }
         const std::array<float,streamCount> values{f.pre[0],f.post[0],f.kick[0],
-            preL,postL,preR,postR,(preL+preR)*.5f,(postL+postR)*.5f, f.phase[0]+phaseKick, f.phase[1]+phaseKick};
+            preL,postL,preR,postR,(preL+preR)*.5f,(postL+postR)*.5f, f.phase[0]+phaseKick, f.phase[1]+phaseKick,
+            phaseKick,phaseBass};
         stereoPower.add(f.post[0],f.post[1]);
         subPower.add(subFilters[0].lowSide(f.post[0]),subFilters[1].lowSide(f.post[1]));
         for (size_t t=0;t<values.size();++t) {
@@ -157,6 +183,8 @@ private:
     size_t phaseSamples=0;
     std::array<double,5> phaseEnergy{};
     std::array<PhaseBand,3> phaseFilters{};
+    PhaseCheck checkAnalyzer;
+    bool checkEnabled=false,checkStartedOnBeat=false;
     StereoPower stereoPower, subPower;
     std::array<SubMono,2> subFilters;
     double rate=48000,fallback=0,lastBeat=-1;int64_t cycle=-1;size_t lastBin=0;bool valid=false;

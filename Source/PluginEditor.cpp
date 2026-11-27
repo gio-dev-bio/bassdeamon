@@ -370,7 +370,7 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     matchCompare.setBounds(1011,568,139,28);
     dryCompare.setTooltip("Switch between original bass and processed bass. The kick sidechain is unchanged.");
     matchCompare.setTooltip("Match processed bass RMS to original bass RMS. Let it settle before comparing. No limiter.");
-    dryCompare.onClick=[this]{processor.compareDry.store(!processor.compareDry.load());};
+    dryCompare.onClick=[this]{processor.compareDry.store(!processor.compareDry.load());processor.invalidatePhaseCheck();};
     matchCompare.onClick=[this]{processor.compareMatch.store(!processor.compareMatch.load());};
     for (auto* button : {&kickEqLearn,&dryCompare,&matchCompare}) face.addAndMakeVisible(*button);
     for (auto* slider : {&kickEqFrequency,&kickEqCut}) {
@@ -409,6 +409,7 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     phaseReference.setValue(processor.phaseReferenceHz.load(),juce::dontSendNotification);
     phaseReference.setTooltip("Reference frequency for the degree dial and the mono sum comparison.");
     phaseReference.onValueChange=[this] {
+        processor.invalidatePhaseCheck();
         processor.phaseReferenceAutomatic.store(false);
         processor.phaseReferenceHz.store(float(phaseReference.getValue()));
         processor.phaseProcessingReferenceHz.store(float(phaseReference.getValue()));
@@ -426,10 +427,6 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     phaseScopeButton.setBounds(620,468,140,26);
     phaseScopeButton.setClickingTogglesState(true);
     phaseScopeButton.setTooltip("Show mono kick + bass at the Phase input and output. The dB comparison matches bass energy in the selected band.");
-    phaseScopeButton.onClick=[this] {
-        processor.phaseScopeEnabled.store(phaseScopeButton.getToggleState());
-        face.repaint();
-    };
     face.addAndMakeVisible(phaseScopeButton);
     addSwitch("duck.on","OFF",{160,1289,62,27},"Duck the full bass signal from the existing kick sidechain.");
     addKnob("duck.amount","AMOUNT"," dB",false,{},"Maximum Duck attenuation.");
@@ -666,14 +663,39 @@ void BassDeamonEditor::layoutMain() {
     phaseAdvanced.setComponentID("view-mode");
     phaseAdvanced.setBounds(1063,461,advancedButtonWidth,advancedButtonHeight);
     phaseAdvanced.onClick=[this]{showPhaseAdvanced=!showPhaseAdvanced;refreshDisplayPage();face.repaint();};
-    const auto compare=phaseScopeButton.onClick;
-    phaseScopeButton.onClick=[this,compare]{
+    phaseScopeButton.onClick=[this]{
         if (phaseScopeButton.getToggleState()) {
             showScope=true;showPhaseAdvanced=false;
+            phaseCheckButton.setToggleState(false,juce::dontSendNotification);
             scopeChannel.setSelectedId(2,juce::dontSendNotification);
         }
-        compare();
         refreshDisplayPage();
+        face.repaint();
+    };
+    for (auto* button : {&phaseCheckButton,&phaseZoomButton,&phaseAnchorButton})
+        face.addAndMakeVisible(*button);
+    phaseCheckButton.setBounds(258,136,130,26);
+    phaseCheckButton.setClickingTogglesState(true);
+    phaseCheckButton.setTooltip("Overlay the mono kick sidechain and the actual mono bass output on the same time and level scale.");
+    phaseCheckButton.onClick=[this] {
+        if (phaseCheckButton.getToggleState())
+            phaseScopeButton.setToggleState(false,juce::dontSendNotification);
+        refreshDisplayPage();
+        face.repaint();
+    };
+    phaseZoomButton.setBounds(768,182,114,26);
+    phaseZoomButton.setClickingTogglesState(true);
+    phaseZoomButton.setToggleState(true,juce::dontSendNotification);
+    phaseZoomButton.setTooltip("Zoom to the strongest kick in this quarter note. Both traces keep the same timing.");
+    phaseZoomButton.onClick=[this]{face.repaint();};
+    phaseAnchorButton.setBounds(996,182,145,26);
+    phaseAnchorButton.setTooltip("With Phase on, apply a fixed rotation at REF after three consistent beats. Undo restores the previous setting.");
+    phaseAnchorButton.onClick=[this] {
+        const auto& measurement=visibleScope.phaseCheck;
+        if (phaseCheckEnabled.load() && phaseCheckIsCurrent() && measurement.stable &&
+            processor.applyPhaseAnchor(measurement.anchorDegrees,measurement.referenceHz,measurement.revision))
+            refreshDisplayPage();
+        face.repaint();
     };
     rotationKnob->setBounds(365,190,138,145);
     legacyRotationKnob->label.setVisible(false);
@@ -731,14 +753,22 @@ void BassDeamonEditor::layoutMain() {
 void BassDeamonEditor::refreshDisplayPage() {
     const bool analyzerPage=!showScope && !showPhaseAdvanced;
     const bool scopePage=showScope && !showPhaseAdvanced;
+    const bool checkPage=scopePage && phaseCheckButton.getToggleState();
+    if (phaseCheckEnabled.exchange(checkPage)!=checkPage) processor.invalidatePhaseCheck();
     analyzerTab.setToggleState(analyzerPage,juce::dontSendNotification);
     scopeTab.setToggleState(scopePage,juce::dontSendNotification);
     processor.phaseScopeEnabled.store(scopePage && scopeChannel.getSelectedId()==2 && phaseScopeButton.getToggleState());
     phaseAdvanced.setToggleState(showPhaseAdvanced,juce::dontSendNotification);
     for (auto* item : std::array<juce::Component*,6>{&spectrumPre,&spectrumPost,&spectrumHold,&analyzerRefresh,&spectrumMin,&spectrumMax})
         item->setVisible(analyzerPage);
-    for (auto* item : std::array<juce::Component*,3>{&scopeChannel,&scopeCompareButton,control("view.hold")})
-        item->setVisible(scopePage);
+    control("view.hold")->setVisible(scopePage);
+    scopeChannel.setVisible(scopePage && !checkPage);
+    scopeCompareButton.setVisible(scopePage && !checkPage);
+    phaseCheckButton.setVisible(scopePage);
+    phaseZoomButton.setVisible(checkPage);
+    phaseAnchorButton.setVisible(checkPage);
+    phaseAnchorButton.setEnabled(checkPage && phaseCheckIsCurrent() && visibleScope.phaseCheck.stable &&
+        std::abs(visibleScope.phaseCheck.anchorDegrees)>=.5 && processor.canApplyPhaseAnchor());
     for (auto* item : phaseControls) item->setVisible(showPhaseAdvanced);
     const bool legacy=processor.parameters.getRawParameterValue("phase.rotate")->load()>.5f;
     rotationKnob->setVisible(showPhaseAdvanced);
@@ -752,6 +782,12 @@ void BassDeamonEditor::refreshDisplayPage() {
     const bool sync=processor.parameters.getRawParameterValue("duck.timing")->load()>.5f;
     control("duck.release")->setVisible(!sync);
     control("duck.releaseNote")->setVisible(sync);
+}
+
+bool BassDeamonEditor::phaseCheckIsCurrent() const noexcept {
+    const auto& measurement=visibleScope.phaseCheck;
+    return measurement.valid && measurement.revision==processor.phaseCheckRevision() &&
+        std::abs(measurement.referenceHz-processor.phaseReferenceHz.load())<.05;
 }
 
 void BassDeamonEditor::layoutUnmask() {
@@ -921,7 +957,7 @@ void BassDeamonEditor::paintConsole(juce::Graphics& g) {
         g.drawLine(244,626,244,721,.8f);g.drawLine(633,626,633,721,.8f);
     }
     paintReductionMeter(g,panelLeft+panelWidth*.5f,542,glueGr,20,raw);
-    paintReductionMeter(g,panelLeft+panelStride+panelWidth*.5f,542,processor.duckReduction.load(),18,raw);
+    paintReductionMeter(g,panelLeft+panelStride+panelWidth*.5f,542,duckGr,int(bassdeamon::maxDuckDepthDb),raw);
     if (!showUnmaskAdvanced) paintReductionMeter(g,panelLeft+2*panelStride+panelWidth*.5f,542,processor.unmaskReduction.load(),24,raw);
     console::text(g,"ATTACK",{266,timingAttackY-19,100,19},12,console::muted);
     console::text(g,"RELEASE",{266,timingReleaseY-19,100,19},12,console::muted);
@@ -1201,20 +1237,37 @@ int BassDeamonEditor::paintSpectrumPlot(juce::Graphics& g,juce::Rectangle<float>
     return activeRegions;
 }
 void BassDeamonEditor::paintWave(juce::Graphics& g){
-    console::text(g,"OSCILLOSCOPE / KICK + BASS",{47,337,300,20},13,console::cream);
+    const bool phaseCheckView=phaseCheckButton.getToggleState();
+    console::text(g,phaseCheckView?"PHASE CHECK / MONO":"OSCILLOSCOPE / KICK + BASS",{47,337,290,20},13,console::cream);
     const juce::Colour postColour(0xff95f4ab);
     const juce::Colour preColour(0xffe9ba78);
-    const bool phaseView=scopeChannel.getSelectedId()==2 && phaseScopeButton.getToggleState() &&
+    const bool phaseView=!phaseCheckView && scopeChannel.getSelectedId()==2 && phaseScopeButton.getToggleState() &&
         processor.parameters.getRawParameterValue("phase.on")->load()>.5f;
     const bool phaseMeasured=phaseView && visibleScope.phaseMeasured
         && std::abs(visibleScope.measuredPhaseHz-processor.phaseReferenceHz.load())<.05
         && processor.parameters.getRawParameterValue("phase.on")->load()>.5f
         && processor.parameters.getRawParameterValue("global.on")->load()>.5f;
-    console::text(g,phaseView?"ON":"POST",{373,337,68,20},13,postColour);
-    if (phaseView || compareScopePre) console::text(g,phaseView?"OFF":"PRE",{441,337,65,20},13,preColour);
+    if (phaseCheckView) {
+        console::text(g,"KICK",{307,337,70,20},13,preColour);
+        console::text(g,"BASS POST",{390,337,130,20},13,postColour);
+    } else {
+        console::text(g,phaseView?"ON":"POST",{373,337,68,20},13,postColour);
+        if (phaseView || compareScopePre) console::text(g,phaseView?"OFF":"PRE",{441,337,65,20},13,preColour);
+    }
 
     using Scope=bassdeamon::BeatScope;
     const bool mono=scopeChannel.getSelectedId()==2;
+    size_t firstBin=0, binCount=Scope::size;
+    if (phaseCheckView && phaseZoomButton.getToggleState()) {
+        binCount=std::clamp(size_t(std::ceil(120*Scope::size/visibleScope.milliseconds)),size_t(2),Scope::size);
+        const auto levelAt=[&](size_t i) {
+            return std::max(std::abs(visibleScope.low[Scope::kickMono][i]),std::abs(visibleScope.high[Scope::kickMono][i]));
+        };
+        size_t peakBin=0;
+        for (size_t i=1;i<Scope::size;++i) if (levelAt(i)>levelAt(peakBin)) peakBin=i;
+        const size_t preRoll=binCount/8;
+        firstBin=peakBin>=preRoll ? std::min(peakBin-preRoll,Scope::size-binCount) : 0;
+    }
     const juce::Rectangle<float> bezel(42,362,1116,216);
     const auto glass=bezel.reduced(5,4);
     const auto plot=glass.reduced(10,3).withTrimmedLeft(22);
@@ -1234,14 +1287,17 @@ void BassDeamonEditor::paintWave(juce::Graphics& g){
     float maximum=.05f;
     const auto measure=[&](Scope::Stream stream) {
         for (const auto* values : {&visibleScope.high[stream],&visibleScope.low[stream]})
-            for (float v : *values) maximum=std::max(maximum,std::abs(v));
+            for (size_t i=firstBin;i<firstBin+binCount;++i) maximum=std::max(maximum,std::abs((*values)[i]));
     };
-    if (phaseView) { measure(Scope::phaseOff); measure(Scope::phaseOn); }
-    else measure(mono?Scope::postMono:Scope::postLeft);
-    if (!phaseView && !mono) measure(Scope::postRight);
-    if (!phaseView && compareScopePre) {
-        measure(mono?Scope::preMono:Scope::preLeft);
-        if (!mono) measure(Scope::preRight);
+    if (phaseCheckView) { measure(Scope::kickMono); measure(Scope::bassPostMono); }
+    else if (phaseMeasured) { measure(Scope::phaseOff); measure(Scope::phaseOn); }
+    else {
+        measure(mono?Scope::postMono:Scope::postLeft);
+        if (!mono) measure(Scope::postRight);
+        if (compareScopePre && !phaseView) {
+            measure(mono?Scope::preMono:Scope::preLeft);
+            if (!mono) measure(Scope::preRight);
+        }
     }
     const auto lane=[&](juce::Rectangle<float> area,const char* label,Scope::Stream pre,Scope::Stream post) {
         const float centre=area.getCentreY();
@@ -1260,12 +1316,12 @@ void BassDeamonEditor::paintWave(juce::Graphics& g){
             if (visibleScope.completed==0) return;
             const float scale=area.getHeight()*.43f/maximum;
             juce::Path line, peaks;
-            for (size_t i=0;i<Scope::size;++i) {
-                const float x=area.getX()+float(i)*area.getWidth()/float(Scope::size-1);
+            for (size_t i=firstBin;i<firstBin+binCount;++i) {
+                const float x=area.getX()+float(i-firstBin)*area.getWidth()/float(binCount-1);
                 const float low=centre-visibleScope.low[stream][i]*scale;
                 const float high=centre-visibleScope.high[stream][i]*scale;
                 const float middle=(low+high)*.5f;
-                if (i==0) line.startNewSubPath(x,middle); else line.lineTo(x,middle);
+                if (i==firstBin) line.startNewSubPath(x,middle); else line.lineTo(x,middle);
                 if (low-high>.5f) {peaks.startNewSubPath(x,low);peaks.lineTo(x,high);}
             }
             g.setColour(colour.withMultipliedAlpha(.18f));
@@ -1279,10 +1335,12 @@ void BassDeamonEditor::paintWave(juce::Graphics& g){
             trace(Scope::postMono,postColour.withAlpha(.65f));
             return;
         }
-        if (phaseView || compareScopePre) trace(pre,preColour.withAlpha(.72f));
+        if (phaseCheckView || phaseView || compareScopePre) trace(pre,preColour.withAlpha(phaseCheckView?.88f:.72f));
         trace(post,postColour);
     };
-    if (phaseView) {
+    if (phaseCheckView) {
+        lane(plot,"M",Scope::kickMono,Scope::bassPostMono);
+    } else if (phaseView) {
         lane(plot,"M",Scope::phaseOff,Scope::phaseOn);
     } else if (mono) {
         lane(plot,"M",Scope::preMono,Scope::postMono);
@@ -1301,10 +1359,20 @@ void BassDeamonEditor::paintWave(juce::Graphics& g){
             juce::String(processor.phaseReferenceHz.load(),1)+" Hz",{285,581,222,14},11,postColour);
     }
     const bool host=processor.tempoFromHost.load();
-    console::text(g,"1/4 NOTE / "+juce::String(visibleScope.milliseconds,1)+" ms / "+(host?"PROJECT ":"FALLBACK ")+
+    const double timeShown=visibleScope.milliseconds*double(binCount)/Scope::size;
+    console::text(g,juce::String(binCount==Scope::size?"1/4 NOTE / ":"ZOOM / ")+juce::String(timeShown,1)+" ms / "+(host?"PROJECT ":"FALLBACK ")+
         juce::String(processor.tempo.load(),1)+" BPM",{48,581,230,14},11,console::cream);
     const auto& sub=visibleScope.subMonoCheck;
-    if (!phaseView) console::text(g,"SUB FOLD LOSS  "+(sub.active?juce::String(sub.foldLossDb,1)+" dB":juce::String("--")),
+    if (phaseCheckView) {
+        const auto& measurement=visibleScope.phaseCheck;
+        const bool held=processor.parameters.getRawParameterValue("view.hold")->load()>.5f;
+        const bool valid=held?measurement.valid:phaseCheckIsCurrent();
+        const auto degrees=valid?(measurement.degrees>=0?"+":"")+juce::String(measurement.degrees,1)+
+            juce::String::charToString(0x00b0):juce::String("--");
+        const double reference=valid?measurement.referenceHz:processor.phaseReferenceHz.load();
+        console::text(g,"PHASE  "+degrees+"  @ "+juce::String(reference,1)+" Hz",
+                      {280,581,225,14},11,valid?postColour:console::cream);
+    } else if (!phaseView) console::text(g,"SUB FOLD LOSS  "+(sub.active?juce::String(sub.foldLossDb,1)+" dB":juce::String("--")),
                   {280,581,225,14},11,console::cream,juce::Justification::centredRight);
     const auto& check=visibleScope.monoCheck;
     juce::String monoStatus="BASS OUT MONO CHECK";
@@ -1380,6 +1448,7 @@ void BassDeamonEditor::analyzeFrames(double now) {
     }
     const auto beforeSequence=analyzer.streamSequence();
     const bool holdScope=processor.parameters.getRawParameterValue("view.hold")->load()>.5f;
+    analyzer.scope.setPhaseCheckEnabled(phaseCheckEnabled.load());
     analyzer.scope.setPhaseFrequency(processor.phaseReferenceHz.load());
     analyzer.scope.setSubFrequency(processor.parameters.getRawParameterValue("subMono.hz")->load());
     analyzer.consume(processor.analysisQueue,processor.tempo.load(),holdScope);
@@ -1478,6 +1547,7 @@ void BassDeamonEditor::refreshVisuals(double clockMilliseconds) {
         face.repaint(24,128,1152,320);
     if (!bypassChanged && lastMetersPoll>=0 && clockMilliseconds>=lastMetersPoll &&
         clockMilliseconds-lastMetersPoll<30) return;
+    const double meterElapsed=lastMetersPoll>=0 ? std::max(0.,clockMilliseconds-lastMetersPoll) : 30.;
     lastMetersPoll=clockMilliseconds;
     processor.refreshHistory();undoButton.setEnabled(processor.canUndo());redoButton.setEnabled(processor.canRedo());
     cpuLabel.setText("DSP CPU "+juce::String(processor.cpuLoad.getLoadAsPercentage(),1)+"%  |  ANALYZER "+juce::String(analyzerMilliseconds,1)+" ms  |  OVR "+juce::String(processor.cpuLoad.getXRunCount()),juce::dontSendNotification);
@@ -1501,6 +1571,8 @@ void BassDeamonEditor::refreshVisuals(double clockMilliseconds) {
     for(size_t i=0;i<bass.size();++i){bass[i]=0.7f*bass[i]+0.3f*processor.spectrumBass[i].load();kick[i]=0.7f*kick[i]+0.3f*processor.spectrumKick[i].load();cut[i]=processor.spectrumCut[i].load();}
     for(size_t i=0;i<3;++i)compensation[i]=processor.agcMeters[i].load();
     glueGr=0.65f*glueGr+0.35f*processor.glueReduction.load();focus=processor.focusHz.load();q=processor.unmaskQ.load();
+    duckGr=std::max(processor.consumeDuckMeterPeak(),duckGr*float(std::exp(-meterElapsed/35.)));
+    if (duckGr<.05f) duckGr=0;
     peak=static_cast<float>(bassdeamon::db(processor.outputPeak.load()));sidePeak=processor.kickPeak.load();inputDb=processor.inputRmsDb.load();outputDb=processor.outputRmsDb.load();
     if(peak>=0)clipFrames=90;else clipFrames=std::max(0,clipFrames-1);
     for(auto& sw:switches)if(sw->button.getComponentID()=="tube.audition")sw->button.setEnabled(processor.parameters.getRawParameterValue("global.on")->load()>.5f);
@@ -1513,7 +1585,7 @@ void BassDeamonEditor::refreshVisuals(double clockMilliseconds) {
     phaseAutoReference.setToggleState(processor.phaseReferenceAutomatic.load(),juce::dontSendNotification);
     if (bypassed) {
         inputDb=outputDb=peak=-120;
-        glueGr=sidePeak=0;
+        glueGr=duckGr=sidePeak=0;
     }
     if (autoPanel.isVisible()) refreshAutoMix();
     face.repaint(24,60,1152,66);

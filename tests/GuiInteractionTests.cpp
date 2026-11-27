@@ -16,6 +16,131 @@ public:
 };
 }
 int interactionTests(){
+    {
+        constexpr int rate=44100, block=4096;
+        auto processor=std::make_unique<BassDeamonProcessor>();
+        auto layout=processor->getBusesLayout();
+        layout.inputBuses.set(0,juce::AudioChannelSet::mono());
+        layout.outputBuses.set(0,juce::AudioChannelSet::mono());
+        layout.inputBuses.set(1,juce::AudioChannelSet::mono());
+        ensure(processor->setBusesLayout(layout),"Duck meter test layout rejected");
+        const auto set=[&](const char* id,float value) {
+            auto* parameter=processor->parameters.getParameter(id);
+            parameter->setValueNotifyingHost(parameter->convertTo0to1(value));
+        };
+        set("glue.on",0);set("unmask.on",0);set("duck.on",1);set("duck.attack",0);set("duck.release",20);
+        processor->prepareToPlay(rate,block);
+        std::unique_ptr<BassDeamonEditor> gui(static_cast<BassDeamonEditor*>(processor->createEditor()));
+        gui->stopTimer();
+        juce::AudioBuffer<float> buffer(2,block);
+        juce::MidiBuffer midi;
+        const auto hit=[&](float depth,double now) {
+            set("duck.amount",depth);
+            buffer.clear();
+            for (int n=0;n<block;++n) buffer.setSample(0,n,.25f);
+            buffer.setSample(1,0,.02f);
+            processor->processBlock(buffer,midi);
+            ensure(std::abs(buffer.getSample(0,0)-.25*bassdeamon::gain(-depth))<1e-7 &&
+                   processor->duckReduction.load()<4,"Fixture failed to peak and release within a single host block");
+            gui->refreshVisuals(now);
+            ensure(std::abs(gui->duckGr-depth)<.001f,"Needle missed the transient at the head of the host block");
+            const auto meter=gui->face.createComponentSnapshot({470,568,200,32},true);
+            double xSum=0;
+            int pixels=0;
+            for (int y=0;y<meter.getHeight();++y) for (int x=0;x<meter.getWidth();++x) {
+                const auto colour=meter.getPixelAt(x,y);
+                if (colour.getRed()==129 && colour.getGreen()==56 && colour.getBlue()==42) { xSum+=x; ++pixels; }
+            }
+            ensure(pixels>0,"Meter snapshot is missing the needle");
+            return xSum/pixels;
+        };
+        const double x18=hit(18,0);
+        const double x24=hit(24,50);
+        ensure(x24<x18-4,"The Duck needle is still pinned at -18 dB");
+        gui->refreshVisuals(350);
+        ensure(gui->duckGr==0,"The Duck needle held a stale reading after audio callbacks stopped");
+        std::cout<<"PASS real Duck needle moves from -18 to -24 dB, catches short hits and releases when idle\n";
+    }
+    {
+        constexpr int rate=44100, block=256;
+        constexpr double reference=55;
+        auto processor=std::make_unique<BassDeamonProcessor>();
+        auto layout=processor->getBusesLayout();
+        layout.inputBuses.set(0,juce::AudioChannelSet::mono());
+        layout.outputBuses.set(0,juce::AudioChannelSet::mono());
+        layout.inputBuses.set(1,juce::AudioChannelSet::mono());
+        ensure(processor->setBusesLayout(layout),"Phase Check test layout rejected");
+        const auto set=[&](const char* id,float value) {
+            auto* parameter=processor->parameters.getParameter(id);
+            parameter->setValueNotifyingHost(parameter->convertTo0to1(value));
+        };
+        set("glue.on",0);set("unmask.on",0);
+        processor->prepareToPlay(rate,block);
+        processor->acceptKickReference(reference);
+        TestPlayHead head;
+        processor->setPlayHead(&head);
+        std::unique_ptr<BassDeamonEditor> gui(static_cast<BassDeamonEditor*>(processor->createEditor()));
+        gui->stopTimer();
+        const auto before=processor->parameters.copyState().toXmlString();
+        gui->scopeTab.onClick();
+        gui->phaseCheckButton.setToggleState(true,juce::dontSendNotification);
+        gui->phaseCheckButton.onClick();
+        ensure(gui->phaseCheckButton.isVisible() && !gui->scopeChannel.isVisible() &&
+               gui->phaseZoomButton.isVisible() && gui->phaseAnchorButton.isVisible() &&
+               before==processor->parameters.copyState().toXmlString(),"Phase Check changed audio controls or layout routing");
+        juce::AudioBuffer<float> buffer(2,block);
+        juce::MidiBuffer midi;
+        int index=0;
+        const auto play=[&] {
+            for (int b=0;b<390;++b) {
+                head.time=double(index)/rate;
+                for (int n=0;n<block;++n,++index) {
+                    const double age=std::fmod(double(index)/rate,.5);
+                    const double pulse=2*bassdeamon::pi*reference*age;
+                    buffer.setSample(0,n,float(.26*std::sin(pulse+50*bassdeamon::pi/180)));
+                    buffer.setSample(1,n,float(.45*std::exp(-age*22)*std::sin(pulse)));
+                }
+                processor->processBlock(buffer,midi);
+                if (b%6==0) gui->refreshVisuals(double(index)*1000/rate);
+            }
+            gui->refreshVisuals(double(index)*1000/rate);
+        };
+        play();
+        ensure(gui->phaseCheckIsCurrent() && std::abs(gui->visibleScope.phaseCheck.degrees-50)<4 &&
+               !gui->phaseAnchorButton.isEnabled(),"Phase Check must read the output even when Phase is off");
+        const auto overlay=gui->face.createComponentSnapshot({73,211,1060,204},true);
+        int gold=0,green=0;
+        for (int y=0;y<overlay.getHeight();++y) for (int x=0;x<overlay.getWidth();++x) {
+            const auto colour=overlay.getPixelAt(x,y);
+            gold+=colour.getRed()>150 && colour.getRed()>colour.getGreen()+20 && colour.getGreen()>colour.getBlue()+20;
+            green+=colour.getGreen()>150 && colour.getGreen()>colour.getRed()+25 && colour.getGreen()>colour.getBlue()+10;
+        }
+        ensure(gold>100 && green>100,"Phase Check did not paint separate amber kick and green bass traces");
+        set("phase.on",1);
+        play();
+        ensure(gui->phaseAnchorButton.isEnabled(),"Phase Anchor was unavailable on stable shared low end");
+        const auto previous=gui->visibleScope.phaseCheck;
+        if (const auto* path=std::getenv("BASSDEAMON_PHASE_CHECK_PREVIEW")) {
+            gui->setSize(1200,870);
+            const auto image=gui->createComponentSnapshot(gui->getLocalBounds(),true);
+            auto stream=juce::File(juce::String::fromUTF8(path)).createOutputStream();
+            juce::PNGImageFormat format;
+            ensure(stream && stream->setPosition(0) && stream->truncate().wasOk() &&
+                   format.writeImageToStream(image,*stream),"Phase Check preview could not be saved");
+        }
+        gui->phaseAnchorButton.onClick();
+        ensure(!gui->phaseAnchorButton.isEnabled() &&
+               !processor->applyPhaseAnchor(previous.anchorDegrees,reference,previous.revision),
+               "An old Phase Anchor reading could be applied twice");
+        play();
+        ensure(gui->phaseCheckIsCurrent() && std::abs(gui->visibleScope.phaseCheck.degrees)<5,
+               "The Phase Anchor correction did not align the real processed bass at the reference");
+        std::cout<<"Phase Check at "<<reference<<" Hz: "<<previous.degrees<<" -> "
+                 <<gui->visibleScope.phaseCheck.degrees<<" degrees\n";
+        ensure(processor->undoEdit() && std::abs(processor->parameters.getRawParameterValue("phase.angle")->load())<.001f,
+               "Undo did not restore the pre-Anchor rotation");
+        std::cout<<"PASS real Phase Check overlay and one-shot Phase Anchor with post-output verification and undo\n";
+    }
     // Changing the display must leave every output sample and every audio
     // parameter untouched, including adaptive processors and Auto Gain.
     {

@@ -38,8 +38,52 @@ int main(){try{
     check(stereo.high[BeatScope::postLeft][0]==.625f &&
           stereo.low[BeatScope::postRight][0]==-.375f,"scope lost the independent stereo sums");
     check(stereo.high[BeatScope::postMono][0]==.125f,"mono scope did not fold both sums");
+    check(stereo.high[BeatScope::kickMono][0]==.125f && stereo.high[BeatScope::bassPostMono][0]==0,
+          "Phase Check mixed the kick into the bass or skipped the mono fold");
     check(stereo.monoCheck.correlationValid && stereo.monoCheck.correlation==-1 &&
           stereo.monoCheck.foldLossDb<=-79.99,"bass mono check included the kick or missed cancellation");
+    {
+        enum class Profile { stable, opposite, drifting, otherNote, silent, audition, noise, automation };
+        const auto measurePhase=[](double rate,double reference,Profile profile) {
+            BeatScope scope;
+            scope.prepare(rate);
+            scope.setPhaseFrequency(reference);
+            scope.setPhaseCheckEnabled(true);
+            std::mt19937 random(78096);
+            for (size_t n=0;n<=size_t(2*rate);++n) {
+                const double time=double(n)/rate;
+                const double hit=std::fmod(time,.5);
+                const double offset=profile==Profile::opposite?180:profile==Profile::drifting?120*int(time*2):50;
+                const double frequency=reference+(profile==Profile::otherNote?20:0);
+                const float kick=float(.44*std::exp(-hit*22)*std::sin(2*pi*reference*hit));
+                float bass=float(.25*std::sin(2*pi*frequency*hit+offset*pi/180));
+                if (profile==Profile::silent) bass=0;
+                if (profile==Profile::noise) bass=.2f*float(double(random())/4294967295.*2-1);
+                AnalysisFrame frame;
+                frame.beat=time*2;
+                frame.kick={kick,kick};
+                frame.post={bass,bass};
+                frame.wetOutput=profile!=Profile::audition;
+                frame.phaseRevision=profile==Profile::automation?uint32_t(time*4):42;
+                scope.tick(frame,120,false);
+            }
+            return scope.phaseCheck;
+        };
+        for (const double rate : {44100.,48000.,96000.}) for (const double reference : {44.,55.,80.}) {
+            const auto stable=measurePhase(rate,reference,Profile::stable);
+            check(stable.valid && stable.stable && stable.revision==42 &&
+                  std::abs(stable.anchorDegrees-50)<4,"Phase Check missed a stable signed offset");
+            const auto opposite=measurePhase(rate,reference,Profile::opposite);
+            check(opposite.stable && std::abs(std::abs(opposite.anchorDegrees)-180)<4,
+                  "Phase Anchor lost polarity cancellation at the signed angle boundary");
+            for (const auto profile : {Profile::drifting,Profile::otherNote,Profile::silent,
+                                      Profile::audition,Profile::noise,Profile::automation}) {
+                const auto rejected=measurePhase(rate,reference,profile);
+                check(!rejected.stable,"Phase Anchor accepted incompatible or unstable audio");
+            }
+        }
+        std::cout<<"PASS Phase Check separate mono signals and stable-reference rejection across rates\n";
+    }
     StereoPhaseAnalysis phaseCheck;
     phaseCheck.prepare(48000);
     for (size_t beat=0;beat<4;++beat) {

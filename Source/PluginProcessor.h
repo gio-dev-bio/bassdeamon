@@ -56,6 +56,11 @@ public:
     void applyBalanceTrim(float db);
     void saveBalanceReference();
     std::atomic<bool> phaseScopeEnabled{false};
+    uint32_t phaseCheckRevision() const noexcept { return phaseRevision.load(std::memory_order_relaxed); }
+    void invalidatePhaseCheck() noexcept { phaseRevision.fetch_add(1,std::memory_order_relaxed); }
+    bool canApplyPhaseAnchor() const noexcept;
+    bool applyPhaseAnchor(double offsetDegrees, double referenceHz, uint32_t revision);
+    float consumeDuckMeterPeak() noexcept { return duckMeterPeak.exchange(0,std::memory_order_relaxed); }
     int selectedAB() const noexcept { return abSlot; }
     void requestKickEqLearn() noexcept { kickEqProgress.store(0); kickEqStatus.store(5); kickEqLearnRequested.store(true); }
     std::atomic<bool> compareDry{false}, compareMatch{false};
@@ -104,7 +109,7 @@ private:
     static juce::AudioProcessorValueTreeState::ParameterLayout layout();
     bassdeamon::Settings readSettings(bool proposal = false) const noexcept;
     void timerCallback() override;
-    void parameterValueChanged(int,float) override {}
+    void parameterValueChanged(int,float) override { invalidatePhaseCheck(); }
     void parameterGestureChanged(int,bool starting) override;
     void publishMeters() noexcept;
     void captureAutoMix(const juce::AudioBuffer<float>& bass, const juce::AudioBuffer<float>& kick,
@@ -122,6 +127,8 @@ private:
     std::array<std::atomic<float>,parameterCount> autoParameters{};
     std::array<float,parameterCount> autoOriginal{};
     std::atomic<bool> hostBypassed{false};
+    std::atomic<uint32_t> phaseRevision{0};
+    std::atomic<float> duckMeterPeak{0};
     std::atomic<float> autoDryDb{0}, autoWetDb{0};
     bassdeamon::Settings autoBase;
     bassdeamon::Engine::RuntimeState autoRuntime{};

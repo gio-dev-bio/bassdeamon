@@ -49,6 +49,7 @@ private:
     void layoutMain();
     void layoutUnmask();
     void refreshDisplayPage();
+    bool phaseCheckIsCurrent() const noexcept;
     juce::Component* control(const char* id);
     juce::TextButton analyzerTab{"ANALYZER"}, scopeTab{"SCOPE"};
     juce::TextButton phaseAdvanced{"ADVANCED"}, duckAdvanced{"ADVANCED"};
@@ -100,6 +101,8 @@ private:
     bassdeamon::BeatScope visibleScope;
     juce::ComboBox scopeChannel;
     juce::TextButton phaseScopeButton{"PHASE A/B"};
+    juce::TextButton phaseCheckButton{"PHASE CHECK"}, phaseZoomButton{"KICK ZOOM"}, phaseAnchorButton{"PHASE ANCHOR"};
+    std::atomic<bool> phaseCheckEnabled{false};
     juce::Slider phaseReference, phaseAngle;
     juce::ToggleButton phaseAutoReference{"AUTO REF"};
     std::unique_ptr<juce::ParameterAttachment> phaseAngleAttachment;
@@ -166,7 +169,7 @@ private:
     juce::Image grain;
     std::array<float,bassdeamon::bandCount> bass{},kick{},cut{};
     std::array<float,3> compensation{};
-    float glueGr=0, focus=75,peak=-120,inputDb=-120,outputDb=-120,sidePeak=0,q=2;
+    float glueGr=0, duckGr=0, focus=75,peak=-120,inputDb=-120,outputDb=-120,sidePeak=0,q=2;
     int clipFrames=0;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(BassDeamonEditor)
 };

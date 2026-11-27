@@ -76,7 +76,7 @@ struct Settings {
 constexpr size_t bandCount = 12;
 inline constexpr std::array<double, bandCount> bandFrequencies{30, 38, 48, 60, 75, 94, 118, 148, 186, 234, 295, 370};
 struct Meters {
-    double duckReductionDb = 0;
+    double duckReductionDb = 0, duckPeakReductionDb = 0;
     double matchGainDb = 0;
     double glueReductionDb = 0.0, unmaskReductionDb = 0.0;
     std::array<double, 3> agcDb{};
@@ -498,7 +498,7 @@ public:
         allpassX.fill(0); allpassY.fill(0);
         angleX={};angleY={};angleMix=0;angleCoefficient=0;angleLag=0;angleTransition.reset(1);
         duckEnvelope = duckReduction = 0;
-        meters.duckReductionDb = 0;
+        meters.duckReductionDb = meters.duckPeakReductionDb = 0;
         duckModeInitialised = false;
         duckBassBands={};duckKickBands={};
         duckShelf = {}; deepDuckShelf = {}; duckShelfHz = 0;
@@ -686,7 +686,7 @@ public:
             duckBassBands={};duckKickBands={};
             duckBandMix.reset(duckBandTarget);
         }
-        double displayedDuckReduction=0;
+        double displayedDuckReduction=0, peakDuckReduction=0;
         double glueGain = 1;
         for (int n = 0; n < samples; ++n) {
             const float dryLeft=bass[0][n],dryRight=channels==2?bass[1][n]:0;
@@ -963,6 +963,7 @@ public:
                     duckBandReduction.fill(0);
                     for (auto& channel : x) channel*=duckGain;
                 }
+                peakDuckReduction=std::max(peakDuckReduction,displayedDuckReduction);
             }
             const auto beforeUnmask = x;
             const auto selectedPower = [&](const std::array<double, 2>& signal) {
@@ -1156,6 +1157,7 @@ public:
             meters.unmaskReductionDb = (s.unmaskDirect ? std::max(-directCutDb, upperCutDb) : maxCut) * unmaskMix;
         }
         meters.duckReductionDb = displayedDuckReduction;
+        meters.duckPeakReductionDb = peakDuckReduction;
         if (samples > 0) meters.glueReductionDb = -db(glueGain);
         meters.matchGainDb = match ? db(monitorGain.value()) : 0;
         meters.tubeAddedDb=db(std::sqrt(tube.addedPower()));
