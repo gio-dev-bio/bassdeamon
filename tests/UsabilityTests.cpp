@@ -30,6 +30,7 @@ int main(){try{
     for (int i=0;i<=24000;++i) {
         AnalysisFrame f;
         f.beat=i/24000.;
+        f.pre={.75f,.25f};
         f.post={.5f,-.5f};
         f.kick={.125f,.125f};
         stereo.tick(f,120,false);
@@ -38,7 +39,8 @@ int main(){try{
     check(stereo.high[BeatScope::postLeft][0]==.625f &&
           stereo.low[BeatScope::postRight][0]==-.375f,"scope lost the independent stereo sums");
     check(stereo.high[BeatScope::postMono][0]==.125f,"mono scope did not fold both sums");
-    check(stereo.high[BeatScope::kickMono][0]==.125f && stereo.high[BeatScope::bassPostMono][0]==0,
+    check(stereo.high[BeatScope::kickMono][0]==.125f && stereo.high[BeatScope::bassPostMono][0]==0 &&
+          stereo.high[BeatScope::bassPreMono][0]==.5f,
           "Phase Check mixed the kick into the bass or skipped the mono fold");
     check(stereo.monoCheck.correlationValid && stereo.monoCheck.correlation==-1 &&
           stereo.monoCheck.foldLossDb<=-79.99,"bass mono check included the kick or missed cancellation");

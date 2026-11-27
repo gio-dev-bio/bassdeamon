@@ -87,6 +87,8 @@ int interactionTests(){
         gui->phaseCheckButton.onClick();
         ensure(gui->phaseCheckButton.isVisible() && !gui->scopeChannel.isVisible() &&
                gui->phaseZoomButton.isVisible() && gui->phaseAnchorButton.isVisible() &&
+               gui->scopeCompareButton.isVisible() &&
+               !gui->scopeCompareButton.getBounds().intersects(gui->phaseAnchorButton.getBounds()) &&
                before==processor->parameters.copyState().toXmlString(),"Phase Check changed audio controls or layout routing");
         juce::AudioBuffer<float> buffer(2,block);
         juce::MidiBuffer midi;
@@ -106,20 +108,50 @@ int interactionTests(){
             gui->refreshVisuals(double(index)*1000/rate);
         };
         play();
-        ensure(gui->phaseCheckIsCurrent() && std::abs(gui->visibleScope.phaseCheck.degrees-50)<4 &&
+        ensure(gui->phaseCheckIsCurrent(gui->visibleScope.phaseCheck) && std::abs(gui->visibleScope.phaseCheck.degrees-50)<4 &&
                !gui->phaseAnchorButton.isEnabled(),"Phase Check must read the output even when Phase is off");
-        const auto overlay=gui->face.createComponentSnapshot({73,211,1060,204},true);
-        int gold=0,green=0;
-        for (int y=0;y<overlay.getHeight();++y) for (int x=0;x<overlay.getWidth();++x) {
-            const auto colour=overlay.getPixelAt(x,y);
-            gold+=colour.getRed()>150 && colour.getRed()>colour.getGreen()+20 && colour.getGreen()>colour.getBlue()+20;
-            green+=colour.getGreen()>150 && colour.getGreen()>colour.getRed()+25 && colour.getGreen()>colour.getBlue()+10;
-        }
-        ensure(gold>100 && green>100,"Phase Check did not paint separate amber kick and green bass traces");
+        const auto tracePixels=[&] {
+            const auto overlay=gui->face.createComponentSnapshot({73,211,1060,204},true);
+            int gold=0,green=0,blue=0;
+            for (int y=0;y<overlay.getHeight();++y) for (int x=0;x<overlay.getWidth();++x) {
+                const auto colour=overlay.getPixelAt(x,y);
+                gold+=colour.getRed()>150 && colour.getRed()>colour.getGreen()+20 && colour.getGreen()>colour.getBlue()+20;
+                green+=colour.getGreen()>150 && colour.getGreen()>colour.getRed()+25 && colour.getGreen()>colour.getBlue()+10;
+                blue+=colour.getBlue()>150 && colour.getBlue()>colour.getGreen()+20 && colour.getGreen()>colour.getRed()+15;
+            }
+            return std::array<int,3>{gold,green,blue};
+        };
+        const auto [kickPixels,postPixels,hiddenPrePixels]=tracePixels();
+        ensure(kickPixels>100 && postPixels>100 && hiddenPrePixels==0,
+               "Phase Check did not paint its two default traces");
+        gui->scopeCompareButton.onClick();
+        const auto [overlaidKick,overlaidPost,overlaidPre]=tracePixels();
+        ensure(overlaidKick>100 && overlaidPost>100 && overlaidPre>100,
+               "Compare PRE hid the Post trace when both bass signals coincide");
+        gui->scopeCompareButton.onClick();
         set("phase.on",1);
         play();
         ensure(gui->phaseAnchorButton.isEnabled(),"Phase Anchor was unavailable on stable shared low end");
         const auto previous=gui->visibleScope.phaseCheck;
+        gui->phaseAnchorButton.onClick();
+        ensure(!gui->phaseAnchorButton.isEnabled() &&
+               !processor->applyPhaseAnchor(previous.anchorDegrees,reference,previous.revision),
+               "An old Phase Anchor reading could be applied twice");
+        play();
+        const auto& post=gui->visibleScope.phaseCheck;
+        const auto& pre=gui->visibleScope.phaseCheckPre;
+        ensure(gui->phaseCheckIsCurrent(post) && std::abs(post.degrees)<5,
+               "The Phase Anchor correction did not align the real processed bass at the reference");
+        ensure(gui->phaseCheckIsCurrent(pre) && std::abs(pre.degrees-50)<4 &&
+               pre.revision==post.revision && pre.referenceHz==post.referenceHz,
+               "The phase comparison lost the bass input or used a different kick reference");
+        const auto settings=processor->parameters.copyState().toXmlString();
+        gui->scopeCompareButton.onClick();
+        const auto [comparedKick,comparedPost,comparedPre]=tracePixels();
+        ensure(comparedPre>100 && comparedKick>100 && comparedPost>100 &&
+               settings==processor->parameters.copyState().toXmlString(),
+               "Phase Check Compare PRE did not overlay the input or changed audio parameters");
+        std::cout<<"Phase Check at "<<reference<<" Hz: PRE "<<pre.degrees<<" / POST "<<post.degrees<<" degrees\n";
         if (const auto* path=std::getenv("BASSDEAMON_PHASE_CHECK_PREVIEW")) {
             gui->setSize(1200,870);
             const auto image=gui->createComponentSnapshot(gui->getLocalBounds(),true);
@@ -128,15 +160,8 @@ int interactionTests(){
             ensure(stream && stream->setPosition(0) && stream->truncate().wasOk() &&
                    format.writeImageToStream(image,*stream),"Phase Check preview could not be saved");
         }
-        gui->phaseAnchorButton.onClick();
-        ensure(!gui->phaseAnchorButton.isEnabled() &&
-               !processor->applyPhaseAnchor(previous.anchorDegrees,reference,previous.revision),
-               "An old Phase Anchor reading could be applied twice");
-        play();
-        ensure(gui->phaseCheckIsCurrent() && std::abs(gui->visibleScope.phaseCheck.degrees)<5,
-               "The Phase Anchor correction did not align the real processed bass at the reference");
-        std::cout<<"Phase Check at "<<reference<<" Hz: "<<previous.degrees<<" -> "
-                 <<gui->visibleScope.phaseCheck.degrees<<" degrees\n";
+        gui->scopeCompareButton.onClick();
+        ensure(tracePixels()[2]==0,"Phase Check Compare PRE did not hide the input again");
         ensure(processor->undoEdit() && std::abs(processor->parameters.getRawParameterValue("phase.angle")->load())<.001f,
                "Undo did not restore the pre-Anchor rotation");
         std::cout<<"PASS real Phase Check overlay and one-shot Phase Anchor with post-output verification and undo\n";
@@ -154,8 +179,17 @@ int interactionTests(){
         const auto before=a.parameters.copyState().toXmlString();
         juce::AudioBuffer<float> x(3,256),y(3,256);juce::MidiBuffer midi;
         for(int block=0;block<360;++block){
-            if(block%2==0)gui->spectrumPre.onClick();
-            else gui->spectrumPost.onClick();
+            if(block<120){
+                if(block%2==0)gui->spectrumPre.onClick();
+                else gui->spectrumPost.onClick();
+            } else {
+                if(block==120) {
+                    gui->scopeTab.onClick();
+                    gui->phaseCheckButton.setToggleState(true,juce::dontSendNotification);
+                    gui->phaseCheckButton.onClick();
+                }
+                gui->scopeCompareButton.onClick();
+            }
             if(block%30==0)gui->analyzerRefresh.setValue(3.5+(block/30)*2,juce::sendNotificationSync);
             for(int n=0;n<256;++n){const double t=(block*256+n)/48000.;const float bass=float(.3*std::sin(2*bassdeamon::pi*55*t)+.08*std::sin(2*bassdeamon::pi*110*t));
                 x.setSample(0,n,bass);x.setSample(1,n,bass*.85f);x.setSample(2,n,float(.5*std::exp(-std::fmod(t,.5)*25)*std::sin(2*bassdeamon::pi*57*t)));}

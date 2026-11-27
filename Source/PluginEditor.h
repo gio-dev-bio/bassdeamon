@@ -49,7 +49,7 @@ private:
     void layoutMain();
     void layoutUnmask();
     void refreshDisplayPage();
-    bool phaseCheckIsCurrent() const noexcept;
+    bool phaseCheckIsCurrent(const bassdeamon::PhaseCheckResult&) const noexcept;
     juce::Component* control(const char* id);
     juce::TextButton analyzerTab{"ANALYZER"}, scopeTab{"SCOPE"};
     juce::TextButton phaseAdvanced{"ADVANCED"}, duckAdvanced{"ADVANCED"};

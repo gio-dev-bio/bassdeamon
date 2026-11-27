@@ -686,13 +686,13 @@ void BassDeamonEditor::layoutMain() {
     phaseZoomButton.setBounds(768,182,114,26);
     phaseZoomButton.setClickingTogglesState(true);
     phaseZoomButton.setToggleState(true,juce::dontSendNotification);
-    phaseZoomButton.setTooltip("Zoom to the strongest kick in this quarter note. Both traces keep the same timing.");
+    phaseZoomButton.setTooltip("Zoom to the strongest kick in this quarter note. All traces keep the same timing.");
     phaseZoomButton.onClick=[this]{face.repaint();};
     phaseAnchorButton.setBounds(996,182,145,26);
     phaseAnchorButton.setTooltip("With Phase on, apply a fixed rotation at REF after three consistent beats. Undo restores the previous setting.");
     phaseAnchorButton.onClick=[this] {
         const auto& measurement=visibleScope.phaseCheck;
-        if (phaseCheckEnabled.load() && phaseCheckIsCurrent() && measurement.stable &&
+        if (phaseCheckEnabled.load() && phaseCheckIsCurrent(measurement) && measurement.stable &&
             processor.applyPhaseAnchor(measurement.anchorDegrees,measurement.referenceHz,measurement.revision))
             refreshDisplayPage();
         face.repaint();
@@ -754,7 +754,14 @@ void BassDeamonEditor::refreshDisplayPage() {
     const bool analyzerPage=!showScope && !showPhaseAdvanced;
     const bool scopePage=showScope && !showPhaseAdvanced;
     const bool checkPage=scopePage && phaseCheckButton.getToggleState();
-    if (phaseCheckEnabled.exchange(checkPage)!=checkPage) processor.invalidatePhaseCheck();
+    if (phaseCheckEnabled.exchange(checkPage)!=checkPage) {
+        processor.invalidatePhaseCheck();
+        scopeCompareButton.setBounds(checkPage?juce::Rectangle<int>{395,136,132,26}
+                                             :juce::Rectangle<int>{996,182,145,26});
+        scopeCompareButton.setTooltip(checkPage
+            ?"Overlay the bass at the plugin input and compare its phase against the same kick as Bass Post."
+            :"Overlay kick + bass before processing. The green post-processing sum stays visible.");
+    }
     analyzerTab.setToggleState(analyzerPage,juce::dontSendNotification);
     scopeTab.setToggleState(scopePage,juce::dontSendNotification);
     processor.phaseScopeEnabled.store(scopePage && scopeChannel.getSelectedId()==2 && phaseScopeButton.getToggleState());
@@ -763,11 +770,11 @@ void BassDeamonEditor::refreshDisplayPage() {
         item->setVisible(analyzerPage);
     control("view.hold")->setVisible(scopePage);
     scopeChannel.setVisible(scopePage && !checkPage);
-    scopeCompareButton.setVisible(scopePage && !checkPage);
+    scopeCompareButton.setVisible(scopePage);
     phaseCheckButton.setVisible(scopePage);
     phaseZoomButton.setVisible(checkPage);
     phaseAnchorButton.setVisible(checkPage);
-    phaseAnchorButton.setEnabled(checkPage && phaseCheckIsCurrent() && visibleScope.phaseCheck.stable &&
+    phaseAnchorButton.setEnabled(checkPage && phaseCheckIsCurrent(visibleScope.phaseCheck) && visibleScope.phaseCheck.stable &&
         std::abs(visibleScope.phaseCheck.anchorDegrees)>=.5 && processor.canApplyPhaseAnchor());
     for (auto* item : phaseControls) item->setVisible(showPhaseAdvanced);
     const bool legacy=processor.parameters.getRawParameterValue("phase.rotate")->load()>.5f;
@@ -784,8 +791,7 @@ void BassDeamonEditor::refreshDisplayPage() {
     control("duck.releaseNote")->setVisible(sync);
 }
 
-bool BassDeamonEditor::phaseCheckIsCurrent() const noexcept {
-    const auto& measurement=visibleScope.phaseCheck;
+bool BassDeamonEditor::phaseCheckIsCurrent(const bassdeamon::PhaseCheckResult& measurement) const noexcept {
     return measurement.valid && measurement.revision==processor.phaseCheckRevision() &&
         std::abs(measurement.referenceHz-processor.phaseReferenceHz.load())<.05;
 }
@@ -1238,9 +1244,11 @@ int BassDeamonEditor::paintSpectrumPlot(juce::Graphics& g,juce::Rectangle<float>
 }
 void BassDeamonEditor::paintWave(juce::Graphics& g){
     const bool phaseCheckView=phaseCheckButton.getToggleState();
+    const bool comparePhasePre=phaseCheckView && compareScopePre;
     console::text(g,phaseCheckView?"PHASE CHECK / MONO":"OSCILLOSCOPE / KICK + BASS",{47,337,290,20},13,console::cream);
     const juce::Colour postColour(0xff95f4ab);
     const juce::Colour preColour(0xffe9ba78);
+    const juce::Colour bassPreColour(0xffa9ccff);
     const bool phaseView=!phaseCheckView && scopeChannel.getSelectedId()==2 && phaseScopeButton.getToggleState() &&
         processor.parameters.getRawParameterValue("phase.on")->load()>.5f;
     const bool phaseMeasured=phaseView && visibleScope.phaseMeasured
@@ -1250,6 +1258,7 @@ void BassDeamonEditor::paintWave(juce::Graphics& g){
     if (phaseCheckView) {
         console::text(g,"KICK",{307,337,70,20},13,preColour);
         console::text(g,"BASS POST",{390,337,130,20},13,postColour);
+        if (comparePhasePre) console::text(g,"BASS PRE",{521,337,130,20},13,bassPreColour);
     } else {
         console::text(g,phaseView?"ON":"POST",{373,337,68,20},13,postColour);
         if (phaseView || compareScopePre) console::text(g,phaseView?"OFF":"PRE",{441,337,65,20},13,preColour);
@@ -1289,8 +1298,11 @@ void BassDeamonEditor::paintWave(juce::Graphics& g){
         for (const auto* values : {&visibleScope.high[stream],&visibleScope.low[stream]})
             for (size_t i=firstBin;i<firstBin+binCount;++i) maximum=std::max(maximum,std::abs((*values)[i]));
     };
-    if (phaseCheckView) { measure(Scope::kickMono); measure(Scope::bassPostMono); }
-    else if (phaseMeasured) { measure(Scope::phaseOff); measure(Scope::phaseOn); }
+    if (phaseCheckView) {
+        measure(Scope::kickMono);
+        measure(Scope::bassPostMono);
+        if (comparePhasePre) measure(Scope::bassPreMono);
+    } else if (phaseMeasured) { measure(Scope::phaseOff); measure(Scope::phaseOn); }
     else {
         measure(mono?Scope::postMono:Scope::postLeft);
         if (!mono) measure(Scope::postRight);
@@ -1312,7 +1324,7 @@ void BassDeamonEditor::paintWave(juce::Graphics& g){
             g.setColour(postColour.withAlpha(i==2?.26f:.09f));
             g.drawHorizontalLine(juce::roundToInt(y),area.getX(),area.getRight());
         }
-        const auto trace=[&](Scope::Stream stream,juce::Colour colour) {
+        const auto trace=[&](Scope::Stream stream,juce::Colour colour,bool dashed=false) {
             if (visibleScope.completed==0) return;
             const float scale=area.getHeight()*.43f/maximum;
             juce::Path line, peaks;
@@ -1324,12 +1336,21 @@ void BassDeamonEditor::paintWave(juce::Graphics& g){
                 if (i==firstBin) line.startNewSubPath(x,middle); else line.lineTo(x,middle);
                 if (low-high>.5f) {peaks.startNewSubPath(x,low);peaks.lineTo(x,high);}
             }
-            g.setColour(colour.withMultipliedAlpha(.18f));
-            g.strokePath(line,juce::PathStrokeType(4.f));
-            g.setColour(colour.withMultipliedAlpha(.7f));
+            if (!dashed) {
+                g.setColour(colour.withMultipliedAlpha(.18f));
+                g.strokePath(line,juce::PathStrokeType(4.f));
+            }
+            g.setColour(colour.withMultipliedAlpha(dashed?.32f:.7f));
             g.strokePath(peaks,juce::PathStrokeType(1.f));
             g.setColour(colour);
-            g.strokePath(line,juce::PathStrokeType(1.3f));
+            if (dashed) {
+                constexpr float lengths[]{5,4};
+                juce::Path dashes;
+                juce::PathStrokeType(1.4f).createDashedStroke(dashes,line,lengths,2);
+                g.fillPath(dashes);
+            } else {
+                g.strokePath(line,juce::PathStrokeType(1.3f));
+            }
         };
         if (phaseView && !phaseMeasured) {
             trace(Scope::postMono,postColour.withAlpha(.65f));
@@ -1337,6 +1358,7 @@ void BassDeamonEditor::paintWave(juce::Graphics& g){
         }
         if (phaseCheckView || phaseView || compareScopePre) trace(pre,preColour.withAlpha(phaseCheckView?.88f:.72f));
         trace(post,postColour);
+        if (comparePhasePre) trace(Scope::bassPreMono,bassPreColour,true);
     };
     if (phaseCheckView) {
         lane(plot,"M",Scope::kickMono,Scope::bassPostMono);
@@ -1364,14 +1386,24 @@ void BassDeamonEditor::paintWave(juce::Graphics& g){
         juce::String(processor.tempo.load(),1)+" BPM",{48,581,230,14},11,console::cream);
     const auto& sub=visibleScope.subMonoCheck;
     if (phaseCheckView) {
-        const auto& measurement=visibleScope.phaseCheck;
+        const auto& post=visibleScope.phaseCheck;
+        const auto& pre=visibleScope.phaseCheckPre;
         const bool held=processor.parameters.getRawParameterValue("view.hold")->load()>.5f;
-        const bool valid=held?measurement.valid:phaseCheckIsCurrent();
-        const auto degrees=valid?(measurement.degrees>=0?"+":"")+juce::String(measurement.degrees,1)+
-            juce::String::charToString(0x00b0):juce::String("--");
-        const double reference=valid?measurement.referenceHz:processor.phaseReferenceHz.load();
-        console::text(g,"PHASE  "+degrees+"  @ "+juce::String(reference,1)+" Hz",
-                      {280,581,225,14},11,valid?postColour:console::cream);
+        const bool postValid=held?post.valid:phaseCheckIsCurrent(post);
+        const bool preValid=comparePhasePre && (held?pre.valid:phaseCheckIsCurrent(pre));
+        const auto degrees=[](double angle,bool valid) {
+            return valid?(angle>=0?"+":"")+juce::String(angle,1)+juce::String::charToString(0x00b0):juce::String("--");
+        };
+        const double reference=postValid?post.referenceHz:preValid?pre.referenceHz:processor.phaseReferenceHz.load();
+        const auto frequency=" @ "+juce::String(reference,1)+" Hz";
+        if (comparePhasePre) {
+            console::text(g,"PRE "+degrees(pre.degrees,preValid),{280,581,78,14},11,bassPreColour);
+            console::text(g,"POST "+degrees(post.degrees,postValid),{359,581,82,14},11,postColour);
+            console::text(g,frequency,{444,581,70,14},11,console::cream);
+        } else {
+            console::text(g,"PHASE  "+degrees(post.degrees,postValid)+frequency,
+                          {280,581,225,14},11,postValid?postColour:console::cream);
+        }
     } else if (!phaseView) console::text(g,"SUB FOLD LOSS  "+(sub.active?juce::String(sub.foldLossDb,1)+" dB":juce::String("--")),
                   {280,581,225,14},11,console::cream,juce::Justification::centredRight);
     const auto& check=visibleScope.monoCheck;
