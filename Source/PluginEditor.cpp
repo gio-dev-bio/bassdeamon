@@ -756,7 +756,7 @@ void BassDeamonEditor::refreshDisplayPage() {
     const bool checkPage=scopePage && phaseCheckButton.getToggleState();
     if (phaseCheckEnabled.exchange(checkPage)!=checkPage) {
         processor.invalidatePhaseCheck();
-        scopeCompareButton.setBounds(checkPage?juce::Rectangle<int>{395,136,132,26}
+        scopeCompareButton.setBounds(checkPage?juce::Rectangle<int>{640,182,119,26}
                                              :juce::Rectangle<int>{996,182,145,26});
         scopeCompareButton.setTooltip(checkPage
             ?"Overlay the bass at the plugin input and compare its phase against the same kick as Bass Post."
@@ -1258,7 +1258,7 @@ void BassDeamonEditor::paintWave(juce::Graphics& g){
     if (phaseCheckView) {
         console::text(g,"KICK",{307,337,70,20},13,preColour);
         console::text(g,"BASS POST",{390,337,130,20},13,postColour);
-        if (comparePhasePre) console::text(g,"BASS PRE",{521,337,130,20},13,bassPreColour);
+        if (comparePhasePre) console::text(g,"BASS PRE",{521,337,109,20},13,bassPreColour);
     } else {
         console::text(g,phaseView?"ON":"POST",{373,337,68,20},13,postColour);
         if (phaseView || compareScopePre) console::text(g,phaseView?"OFF":"PRE",{441,337,65,20},13,preColour);

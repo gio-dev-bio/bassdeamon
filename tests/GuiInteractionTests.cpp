@@ -88,6 +88,8 @@ int interactionTests(){
         ensure(gui->phaseCheckButton.isVisible() && !gui->scopeChannel.isVisible() &&
                gui->phaseZoomButton.isVisible() && gui->phaseAnchorButton.isVisible() &&
                gui->scopeCompareButton.isVisible() &&
+               gui->scopeCompareButton.getY()==gui->phaseZoomButton.getY() &&
+               !gui->scopeCompareButton.getBounds().intersects(gui->phaseZoomButton.getBounds()) &&
                !gui->scopeCompareButton.getBounds().intersects(gui->phaseAnchorButton.getBounds()) &&
                before==processor->parameters.copyState().toXmlString(),"Phase Check changed audio controls or layout routing");
         juce::AudioBuffer<float> buffer(2,block);
