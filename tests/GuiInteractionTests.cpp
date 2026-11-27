@@ -9,9 +9,14 @@ namespace {
 void ensure(bool v,const char* m){if(!v)throw std::runtime_error(m);}
 class TestPlayHead final:public juce::AudioPlayHead {
 public:
-    double time=0,bpm=120;bool playing=true;
+    double time=0,bpm=120,loopBeats=0;bool playing=true;
     juce::Optional<PositionInfo> getPosition() const override {
-        PositionInfo info;info.setBpm(bpm);info.setTimeInSeconds(time);info.setPpqPosition(time*bpm/60);info.setIsPlaying(playing);return info;
+        PositionInfo info;info.setBpm(bpm);info.setTimeInSeconds(time);info.setPpqPosition(time*bpm/60);info.setIsPlaying(playing);
+        if (loopBeats>0) {
+            info.setIsLooping(true);
+            info.setLoopPoints(LoopPoints{0,loopBeats});
+        }
+        return info;
     }
 };
 }
@@ -59,10 +64,41 @@ int interactionTests(){
         ensure(x24<x18-4,"The Duck needle is still pinned at -18 dB");
         gui->refreshVisuals(350);
         ensure(gui->duckGr==0,"The Duck needle held a stale reading after audio callbacks stopped");
-        std::cout<<"PASS real Duck needle moves from -18 to -24 dB, catches short hits and releases when idle\n";
+        processor->analysisQueue.enabled.store(false);
+        hit(24,400);
+        gui->refreshVisuals(417);
+        ensure(gui->duckGr>0 && gui->duckGr<24,"The Duck needle did not move between other meter updates");
+        processor->analysisQueue.enabled.store(true);
+        buffer.setSize(2,256);
+        set("duck.amount",18);
+        double clock=500;
+        for (const bool lowBand : {false,true}) {
+            set("duck.multiband",lowBand?1:0);
+            std::array<float,2> hitPeaks{},rests{};
+            for (int start=0;start<rate;start+=256) {
+                for (int n=0;n<256;++n) {
+                    const double time=double(start+n)/rate, age=std::fmod(time,.5);
+                    buffer.setSample(0,n,float(.25*std::sin(2*bassdeamon::pi*55*time)));
+                    const double kick=age<.12?.5*std::exp(-age*28)*std::sin(2*bassdeamon::pi*55*age):0;
+                    buffer.setSample(1,n,float(kick));
+                }
+                processor->processBlock(buffer,midi);
+                clock+=256000./rate;
+                gui->refreshVisuals(clock);
+                const double time=double(start)/rate, age=std::fmod(time,.5);
+                const size_t beat=size_t(time*2);
+                if (age<.1) hitPeaks[beat]=std::max(hitPeaks[beat],gui->duckGr);
+                if (age>.34 && age<.44) rests[beat]=std::max(rests[beat],gui->duckGr);
+            }
+            std::cout<<(lowBand?"Low Band":"Full Band")<<" Duck needle: peaks "<<hitPeaks[0]<<" / "<<hitPeaks[1]
+                     <<" dB, rests "<<rests[0]<<" / "<<rests[1]<<" dB\n";
+            ensure(hitPeaks[0]>16 && hitPeaks[1]>16 && rests[0]<1 && rests[1]<1,
+                   "The Duck needle did not rise and return on each kick with fixed settings");
+        }
+        std::cout<<"PASS real Duck needle follows short hits independently of analyzer capture and releases when idle\n";
     }
     {
-        constexpr int rate=44100, block=256;
+        constexpr int rate=44100, block=441, beatSamples=rate/2;
         constexpr double reference=55;
         auto processor=std::make_unique<BassDeamonProcessor>();
         auto layout=processor->getBusesLayout();
@@ -75,9 +111,11 @@ int interactionTests(){
             parameter->setValueNotifyingHost(parameter->convertTo0to1(value));
         };
         set("glue.on",0);set("unmask.on",0);
+        set("phase.delay",2.25f);set("phase.invert",1);set("phase.angle",33);set("phase.rotate",1);
         processor->prepareToPlay(rate,block);
         processor->acceptKickReference(reference);
         TestPlayHead head;
+        head.loopBeats=1;
         processor->setPlayHead(&head);
         std::unique_ptr<BassDeamonEditor> gui(static_cast<BassDeamonEditor*>(processor->createEditor()));
         gui->stopTimer();
@@ -87,7 +125,7 @@ int interactionTests(){
         gui->phaseCheckButton.onClick();
         ensure(gui->phaseCheckButton.isVisible() && !gui->scopeChannel.isVisible() &&
                gui->phaseZoomButton.isVisible() && gui->phaseAnchorButton.isVisible() &&
-               gui->scopeCompareButton.isVisible() &&
+               gui->scopeCompareButton.isVisible() && gui->phaseReference.isVisible() &&
                gui->scopeCompareButton.getY()==gui->phaseZoomButton.getY() &&
                !gui->scopeCompareButton.getBounds().intersects(gui->phaseZoomButton.getBounds()) &&
                !gui->scopeCompareButton.getBounds().intersects(gui->phaseAnchorButton.getBounds()) &&
@@ -95,14 +133,16 @@ int interactionTests(){
         juce::AudioBuffer<float> buffer(2,block);
         juce::MidiBuffer midi;
         int index=0;
-        const auto play=[&] {
-            for (int b=0;b<390;++b) {
-                head.time=double(index)/rate;
+        const auto play=[&](bool sweptKick=false) {
+            for (int b=0;b<250;++b) {
+                head.time=double(index%beatSamples)/rate;
                 for (int n=0;n<block;++n,++index) {
-                    const double age=std::fmod(double(index)/rate,.5);
+                    const double age=double(index%beatSamples)/rate;
                     const double pulse=2*bassdeamon::pi*reference*age;
-                    buffer.setSample(0,n,float(.26*std::sin(pulse+50*bassdeamon::pi/180)));
-                    buffer.setSample(1,n,float(.45*std::exp(-age*22)*std::sin(pulse)));
+                    const double glide=sweptKick?2*bassdeamon::pi*50*.014*(-std::expm1(-age/.014)):0;
+                    const double bassEnvelope=sweptKick?.21*std::min(1.,age/.006):.26;
+                    buffer.setSample(0,n,float(bassEnvelope*std::sin(pulse+(sweptKick?.9:50*bassdeamon::pi/180))));
+                    buffer.setSample(1,n,float((sweptKick?.55:.45)*std::exp(-age*(sweptKick?16:22))*std::sin(pulse+glide)));
                 }
                 processor->processBlock(buffer,midi);
                 if (b%6==0) gui->refreshVisuals(double(index)*1000/rate);
@@ -111,7 +151,8 @@ int interactionTests(){
         };
         play();
         ensure(gui->phaseCheckIsCurrent(gui->visibleScope.phaseCheck) && std::abs(gui->visibleScope.phaseCheck.degrees-50)<4 &&
-               !gui->phaseAnchorButton.isEnabled(),"Phase Check must read the output even when Phase is off");
+               gui->phaseAnchorButton.isEnabled() && gui->phaseAnchorStatus.getText()=="READY TO APPLY",
+               "Phase Anchor was unavailable in a repeated quarter note with Phase disabled");
         const auto tracePixels=[&] {
             const auto overlay=gui->face.createComponentSnapshot({73,211,1060,204},true);
             int gold=0,green=0,blue=0;
@@ -131,14 +172,16 @@ int interactionTests(){
         ensure(overlaidKick>100 && overlaidPost>100 && overlaidPre>100,
                "Compare PRE hid the Post trace when both bass signals coincide");
         gui->scopeCompareButton.onClick();
-        set("phase.on",1);
-        play();
-        ensure(gui->phaseAnchorButton.isEnabled(),"Phase Anchor was unavailable on stable shared low end");
         const auto previous=gui->visibleScope.phaseCheck;
+        const auto get=[&](const char* id){return processor->parameters.getRawParameterValue(id)->load();};
+        ensure(gui->face.getComponentAt(gui->phaseAnchorButton.getBounds().getCentre())==&gui->phaseAnchorButton,
+               "The Phase Anchor hit target is covered");
         gui->phaseAnchorButton.onClick();
         ensure(!gui->phaseAnchorButton.isEnabled() &&
                !processor->applyPhaseAnchor(previous.anchorDegrees,reference,previous.revision),
                "An old Phase Anchor reading could be applied twice");
+        ensure(get("phase.on")==1 && get("phase.delay")==0 && get("phase.invert")==0 && get("phase.rotate")==0,
+               "Phase Anchor revived old delay, polarity or legacy rotation");
         play();
         const auto& post=gui->visibleScope.phaseCheck;
         const auto& pre=gui->visibleScope.phaseCheckPre;
@@ -164,9 +207,23 @@ int interactionTests(){
         }
         gui->scopeCompareButton.onClick();
         ensure(tracePixels()[2]==0,"Phase Check Compare PRE did not hide the input again");
-        ensure(processor->undoEdit() && std::abs(processor->parameters.getRawParameterValue("phase.angle")->load())<.001f,
-               "Undo did not restore the pre-Anchor rotation");
-        std::cout<<"PASS real Phase Check overlay and one-shot Phase Anchor with post-output verification and undo\n";
+        ensure(processor->undoEdit() && get("phase.on")==0 && get("phase.delay")==2.25f &&
+               get("phase.invert")==1 && get("phase.rotate")==1 && std::abs(get("phase.angle")-33)<.001f,
+               "Undo did not restore the complete pre-Anchor Phase state");
+        set("duck.on",1);set("duck.amount",10);set("duck.attack",0);set("unmask.on",1);set("unmask.kickReferenceHz",reference);
+        play(true);
+        ensure(gui->phaseAnchorButton.isEnabled(),"Anchor rejected a repeatable pitch-swept kick after Duck and Unmask");
+        const auto uncorrected=std::abs(gui->visibleScope.phaseCheck.degrees);
+        gui->phaseAnchorButton.onClick();
+        play(true);
+        ensure(gui->phaseCheckIsCurrent(gui->visibleScope.phaseCheck) && uncorrected>90 &&
+               std::abs(gui->visibleScope.phaseCheck.degrees)<12,
+               "Anchor failed to correct the repeated pitch-swept kick");
+        set("view.hold",1);
+        gui->refreshDisplayPage();
+        ensure(!gui->phaseAnchorButton.isEnabled() && gui->phaseAnchorStatus.getText()=="RELEASE HOLD TO MEASURE",
+               "The frozen scope allowed applying Phase Anchor");
+        std::cout<<"PASS real Phase Check overlay and one-shot Phase Anchor on a quarter-note loop, with Duck/Unmask, pitch sweep and undo\n";
     }
     // Changing the display must leave every output sample and every audio
     // parameter untouched, including adaptive processors and Auto Gain.

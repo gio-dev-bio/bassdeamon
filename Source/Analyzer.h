@@ -115,7 +115,10 @@ public:
         fallback=beat+step;
         const auto nextCycle=int64_t(std::floor(beat));const double phase=beat-std::floor(beat);
         const size_t bin=std::min(size-1,size_t(phase*size));
-        if(nextCycle!=cycle){
+        // A host can repeat a single quarter note without changing its
+        // integer PPQ position. The wrap still finishes the previous capture.
+        const bool wrapped=nextCycle==cycle && lastBeat-beat>step*2;
+        if(nextCycle!=cycle || wrapped){
             const bool complete=valid&&lastBin>=size-2&&!hold;
             if (checkEnabled) {
                 const bool checkComplete=complete&&checkStartedOnBeat;

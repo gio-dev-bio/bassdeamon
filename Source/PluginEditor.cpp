@@ -357,6 +357,7 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     lastAnalysisTime=juce::Time::getMillisecondCounterHiRes();
     bassdeamon::AnalysisFrame oldFrame;const auto pending=processor.analysisQueue.pending();
     for(uint32_t i=0;i<pending&&processor.analysisQueue.pop(oldFrame);++i){}
+    processor.consumeDuckMeterPeak();
     processor.analysisQueue.enabled.store(true,std::memory_order_release);
     glueGr=processor.glueReduction.load();
     for(auto* child:face.getChildren())if(child->getY()>=328)child->setTopLeftPosition(child->getX(),child->getY()+72);
@@ -407,7 +408,7 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     phaseReference.setScrollWheelEnabled(false);
     phaseReference.setBounds(623,793,130,21);
     phaseReference.setValue(processor.phaseReferenceHz.load(),juce::dontSendNotification);
-    phaseReference.setTooltip("Reference frequency for the degree dial and the mono sum comparison.");
+    phaseReference.setTooltip("Reference frequency for Phase Check, Phase A/B and the rotation control.");
     phaseReference.onValueChange=[this] {
         processor.invalidatePhaseCheck();
         processor.phaseReferenceAutomatic.store(false);
@@ -689,7 +690,12 @@ void BassDeamonEditor::layoutMain() {
     phaseZoomButton.setTooltip("Zoom to the strongest kick in this quarter note. All traces keep the same timing.");
     phaseZoomButton.onClick=[this]{face.repaint();};
     phaseAnchorButton.setBounds(996,182,145,26);
-    phaseAnchorButton.setTooltip("With Phase on, apply a fixed rotation at REF after three consistent beats. Undo restores the previous setting.");
+    phaseAnchorButton.setTooltip("Apply a fixed rotation at REF after three consistent hits. Enables Phase if needed. Undo restores the previous settings.");
+    phaseAnchorStatus.setBounds(736,136,408,26);
+    phaseAnchorStatus.setFont(console::font(13));
+    phaseAnchorStatus.setJustificationType(juce::Justification::centredRight);
+    phaseAnchorStatus.setInterceptsMouseClicks(false,false);
+    face.addAndMakeVisible(phaseAnchorStatus);
     phaseAnchorButton.onClick=[this] {
         const auto& measurement=visibleScope.phaseCheck;
         if (phaseCheckEnabled.load() && phaseCheckIsCurrent(measurement) && measurement.stable &&
@@ -774,13 +780,30 @@ void BassDeamonEditor::refreshDisplayPage() {
     phaseCheckButton.setVisible(scopePage);
     phaseZoomButton.setVisible(checkPage);
     phaseAnchorButton.setVisible(checkPage);
-    phaseAnchorButton.setEnabled(checkPage && phaseCheckIsCurrent(visibleScope.phaseCheck) && visibleScope.phaseCheck.stable &&
-        std::abs(visibleScope.phaseCheck.anchorDegrees)>=.5 && processor.canApplyPhaseAnchor());
+    phaseAnchorStatus.setVisible(checkPage);
+    if (checkPage) {
+        const auto& measurement=visibleScope.phaseCheck;
+        const bool live=processor.canApplyPhaseAnchor();
+        const bool current=phaseCheckIsCurrent(measurement);
+        const bool ready=live && current && measurement.stable && std::abs(measurement.anchorDegrees)>=.5;
+        phaseAnchorButton.setEnabled(ready);
+        const char* status="PLAY KICK + BASS";
+        if (processor.parameters.getRawParameterValue("view.hold")->load()>.5f) status="RELEASE HOLD TO MEASURE";
+        else if (!live) status="RETURN TO PROCESSED PLAYBACK";
+        else if (current && measurement.stable) status=ready?"READY TO APPLY":"ALIGNED AT REF";
+        else if (current) status="WAITING FOR CONSISTENT HITS";
+        else if (visibleScope.completed>0)
+            status=processor.kickPeak.load()<.003f?"NO KICK SIDECHAIN":"WAITING FOR SHARED LOW END AT REF";
+        phaseAnchorStatus.setText(status,juce::dontSendNotification);
+    } else phaseAnchorButton.setEnabled(false);
     for (auto* item : phaseControls) item->setVisible(showPhaseAdvanced);
     const bool legacy=processor.parameters.getRawParameterValue("phase.rotate")->load()>.5f;
     rotationKnob->setVisible(showPhaseAdvanced);
     legacyRotationKnob->setVisible(showPhaseAdvanced && legacy);
-    phaseAutoReference.setVisible(showPhaseAdvanced);
+    phaseReference.setBounds(checkPage?juce::Rectangle<int>{442,136,133,26}:juce::Rectangle<int>{855,219,133,26});
+    phaseAutoReference.setBounds(checkPage?juce::Rectangle<int>{587,136,144,26}:juce::Rectangle<int>{1000,219,144,26});
+    phaseReference.setVisible(showPhaseAdvanced || checkPage);
+    phaseAutoReference.setVisible(showPhaseAdvanced || checkPage);
     duckAdvanced.setToggleState(showDuckAdvanced,juce::dontSendNotification);
     control("duck.amount")->setVisible(!showDuckAdvanced);
     control("duck.lowHz")->setVisible(showDuckAdvanced);
@@ -1256,6 +1279,7 @@ void BassDeamonEditor::paintWave(juce::Graphics& g){
         && processor.parameters.getRawParameterValue("phase.on")->load()>.5f
         && processor.parameters.getRawParameterValue("global.on")->load()>.5f;
     if (phaseCheckView) {
+        console::text(g,"REF",{402,291,37,26},13,console::muted);
         console::text(g,"KICK",{307,337,70,20},13,preColour);
         console::text(g,"BASS POST",{390,337,130,20},13,postColour);
         if (comparePhasePre) console::text(g,"BASS PRE",{521,337,109,20},13,bassPreColour);
@@ -1527,6 +1551,14 @@ void BassDeamonEditor::refreshVisuals(double clockMilliseconds) {
         clearVisualAnalysis();
         processor.consumeUnmaskResponse();
     }
+    const double duckMeterElapsed=lastDuckMeterPoll>=0 ? std::max(0.,clockMilliseconds-lastDuckMeterPoll) : 0.;
+    lastDuckMeterPoll=clockMilliseconds;
+    const float previousDuck=duckGr;
+    const float duckPeak=processor.consumeDuckMeterPeak();
+    duckGr=bypassed?0.f:std::max(duckPeak,duckGr*float(std::exp(-duckMeterElapsed/35.)));
+    if (duckGr<.05f) duckGr=0;
+    if (duckGr!=previousDuck)
+        face.repaint(panelLeft+panelStride+(panelWidth-232)/2,538,232,76);
     const double currentRate=processor.analyzerRefreshHz();
     if (currentRate!=syncedRefreshHz) {
         syncedRefreshHz=currentRate;
@@ -1579,7 +1611,6 @@ void BassDeamonEditor::refreshVisuals(double clockMilliseconds) {
         face.repaint(24,128,1152,320);
     if (!bypassChanged && lastMetersPoll>=0 && clockMilliseconds>=lastMetersPoll &&
         clockMilliseconds-lastMetersPoll<30) return;
-    const double meterElapsed=lastMetersPoll>=0 ? std::max(0.,clockMilliseconds-lastMetersPoll) : 30.;
     lastMetersPoll=clockMilliseconds;
     processor.refreshHistory();undoButton.setEnabled(processor.canUndo());redoButton.setEnabled(processor.canRedo());
     cpuLabel.setText("DSP CPU "+juce::String(processor.cpuLoad.getLoadAsPercentage(),1)+"%  |  ANALYZER "+juce::String(analyzerMilliseconds,1)+" ms  |  OVR "+juce::String(processor.cpuLoad.getXRunCount()),juce::dontSendNotification);
@@ -1603,8 +1634,6 @@ void BassDeamonEditor::refreshVisuals(double clockMilliseconds) {
     for(size_t i=0;i<bass.size();++i){bass[i]=0.7f*bass[i]+0.3f*processor.spectrumBass[i].load();kick[i]=0.7f*kick[i]+0.3f*processor.spectrumKick[i].load();cut[i]=processor.spectrumCut[i].load();}
     for(size_t i=0;i<3;++i)compensation[i]=processor.agcMeters[i].load();
     glueGr=0.65f*glueGr+0.35f*processor.glueReduction.load();focus=processor.focusHz.load();q=processor.unmaskQ.load();
-    duckGr=std::max(processor.consumeDuckMeterPeak(),duckGr*float(std::exp(-meterElapsed/35.)));
-    if (duckGr<.05f) duckGr=0;
     peak=static_cast<float>(bassdeamon::db(processor.outputPeak.load()));sidePeak=processor.kickPeak.load();inputDb=processor.inputRmsDb.load();outputDb=processor.outputRmsDb.load();
     if(peak>=0)clipFrames=90;else clipFrames=std::max(0,clipFrames-1);
     for(auto& sw:switches)if(sw->button.getComponentID()=="tube.audition")sw->button.setEnabled(processor.parameters.getRawParameterValue("global.on")->load()>.5f);
@@ -1617,7 +1646,7 @@ void BassDeamonEditor::refreshVisuals(double clockMilliseconds) {
     phaseAutoReference.setToggleState(processor.phaseReferenceAutomatic.load(),juce::dontSendNotification);
     if (bypassed) {
         inputDb=outputDb=peak=-120;
-        glueGr=duckGr=sidePeak=0;
+        glueGr=sidePeak=0;
     }
     if (autoPanel.isVisible()) refreshAutoMix();
     face.repaint(24,60,1152,66);

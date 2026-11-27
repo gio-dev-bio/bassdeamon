@@ -102,6 +102,7 @@ private:
     juce::ComboBox scopeChannel;
     juce::TextButton phaseScopeButton{"PHASE A/B"};
     juce::TextButton phaseCheckButton{"PHASE CHECK"}, phaseZoomButton{"KICK ZOOM"}, phaseAnchorButton{"PHASE ANCHOR"};
+    juce::Label phaseAnchorStatus;
     std::atomic<bool> phaseCheckEnabled{false};
     juce::Slider phaseReference, phaseAngle;
     juce::ToggleButton phaseAutoReference{"AUTO REF"};
@@ -159,7 +160,7 @@ private:
     int autoSide = 0;
     bool autoResultShown = false;
     double analyzerMilliseconds=0;
-    double lastAnalysisTime=0, lastMetersPoll=-1;
+    double lastAnalysisTime=0, lastMetersPoll=-1, lastDuckMeterPoll=-1;
     bool staleAnalysis=false;
     juce::ComboBox presets,ceiling;
     std::unique_ptr<State::ComboBoxAttachment> ceilingAttachment;

@@ -70,8 +70,10 @@ public:
         result.valid=complete && compatible && overlapSamples*hz>=2*rate && confidence>=.8;
         if (result.valid) result.degrees=std::arg(cross)*180/pi;
 
-        if (!result.valid || confidence<.9 || (voteCount>0 && votedRevision!=revision)) voteCount=0;
-        if (result.valid && confidence>=.9) {
+        // Pitch sweeps can lower within-hit coherence even when the low-end
+        // angle is repeatable. Require agreement across the valid hits.
+        if (!result.valid || (voteCount>0 && votedRevision!=revision)) voteCount=0;
+        if (result.valid) {
             votedRevision=revision;
             if (voteCount==votes.size()) {
                 votes[0]=votes[1];

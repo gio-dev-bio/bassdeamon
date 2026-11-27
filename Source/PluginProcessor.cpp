@@ -306,10 +306,13 @@ void BassDeamonProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         settings.delta=false;settings.tube.audition=false;
     }
     const bool collectVisuals=settings.active && analysisQueue.enabled.load(std::memory_order_relaxed);
+    float peakDuckReduction=0;
     if(!collectVisuals){
         analysisInterrupted=true;
         engine.process(bass.getArrayOfWritePointers(),bass.getNumChannels(),
                        sideChannels>0?kick:nullptr,sideChannels,bass.getNumSamples(),settings,bpm);
+        if (settings.active && bass.getNumSamples()>0)
+            peakDuckReduction=float(engine.getMeters().duckPeakReductionDb);
     }else{
         if (analysisInterrupted && bass.getNumSamples()>0) {
             analysisQueue.markDiscontinuity();
@@ -322,7 +325,6 @@ void BassDeamonProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         const bool phaseScope=phaseScopeEnabled.load(std::memory_order_relaxed) && settings.active && settings.phase && sideChannels>0;
         const bool normalOutput = !settings.auditionDry && !settings.delta
             && !(settings.tube.enabled && settings.tube.audition);
-        float peakDuckReduction=0;
         for(int offset=0;offset<bass.getNumSamples();offset+=chunkSize){
             const int count=std::min(chunkSize,bass.getNumSamples()-offset);
             float* output[2]{};const float* reference[2]{};
@@ -344,11 +346,12 @@ void BassDeamonProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                 analysisQueue.push(frame);
             }
         }
-        // Keep attacks from blocks that finish between editor refreshes.
-        auto pending=duckMeterPeak.load(std::memory_order_relaxed);
-        while (peakDuckReduction>pending &&
-               !duckMeterPeak.compare_exchange_weak(pending,peakDuckReduction,std::memory_order_relaxed)) {}
     }
+    // Meter the actual Duck gain independently of the scope/FFT taps.
+    // Preserve attacks that finish between editor refreshes.
+    auto pending=duckMeterPeak.load(std::memory_order_relaxed);
+    while (peakDuckReduction>pending &&
+           !duckMeterPeak.compare_exchange_weak(pending,peakDuckReduction,std::memory_order_relaxed)) {}
     if (wasLearning && !engine.learning() && activePhaseLearn==phaseLearnGeneration.load()) {
         const auto r = engine.learnResult();
         learnCorrelation.store(static_cast<float>(r.correlation));
@@ -843,7 +846,7 @@ void BassDeamonProcessor::applyBalanceTrim(float db) {
 
 bool BassDeamonProcessor::canApplyPhaseAnchor() const noexcept {
     const auto settings=readSettings();
-    return settings.phase && !displayBypassed() && getSampleRate()>0 &&
+    return !displayBypassed() && getSampleRate()>0 &&
            !settings.auditionDry && !settings.delta && !(settings.tube.enabled && settings.tube.audition) &&
            autoAudition.load()==0 && !balancePreviewActive.load() && raw[43]->load()<.5f &&
            phaseLearnRequest.load()==0 && phaseLearnResult.load()==0 && learnStatus.load()!=1;
@@ -856,8 +859,10 @@ bool BassDeamonProcessor::applyPhaseAnchor(double offsetDegrees,double reference
 
     const auto settings=readSettings();
     const double rate=getSampleRate();
-    double current=bassdeamon::phaseDegreesAtReference(settings.phaseAngle,settings.phaseReference,referenceHz,rate);
-    if (settings.rotate && settings.phaseAngle==0)
+    double current=settings.phase
+        ? bassdeamon::phaseDegreesAtReference(settings.phaseAngle,settings.phaseReference,referenceHz,rate)
+        : 0;
+    if (settings.phase && settings.rotate && settings.phaseAngle==0)
         current=bassdeamon::allPassDegrees(referenceHz,settings.rotationHz,rate);
     const double desired=std::remainder(current-offsetDegrees,360.);
     const double angle=bassdeamon::phaseDegreesAtReference(desired,referenceHz,settings.phaseReference,rate);
@@ -869,8 +874,15 @@ bool BassDeamonProcessor::applyPhaseAnchor(double offsetDegrees,double reference
         parameter->setValueNotifyingHost(parameter->convertTo0to1(value));
         parameter->endChangeGesture();
     };
+    // The measurement used the current output. Avoid reviving stored delay
+    // or polarity settings when enabling a previously bypassed Phase stage.
+    if (!settings.phase) {
+        if (settings.delayMs!=0) set("phase.delay",0);
+        if (settings.invert) set("phase.invert",0);
+    }
     set("phase.angle",float(angle));
     if (settings.rotate) set("phase.rotate",0);
+    if (!settings.phase) set("phase.on",1);
     refreshHistory();
     undoManager.beginNewTransaction();
     return true;
