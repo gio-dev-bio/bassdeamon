@@ -58,6 +58,7 @@ struct Settings {
     bool duckMultiband = false;
     bool duckPeak = false;
     double duckPeakCeilingDb = defaultPeakDuckCeilingDb;
+    double duckPeakAttackMs = 0, duckPeakReleaseMs = 0;
     std::array<double,3> duckBands{1,.65,.35}; // Body, Punch, Click
     double duckLowHz = 0; // Zero retains the legacy three-band path.
     double duckAmountDb = 3, duckAttackMs = 1.5, duckReleaseMs = 65;
@@ -424,6 +425,7 @@ public:
         kickEqHz = kickEqDb = 0;
         kickEqMix.reset(0);
         duckEnvelope = duckReduction = 0;
+        duckPeakSmoothedGain = 1.;
         duckDetectorRelease = pole(12, sampleRate);
         duckBodyPole=std::exp(-2*pi*110/sampleRate);
         duckPunchPole=std::exp(-2*pi*800/sampleRate);
@@ -509,6 +511,7 @@ public:
         allpassX.fill(0); allpassY.fill(0);
         angleX={};angleY={};angleMix=0;angleCoefficient=0;angleLag=0;angleTransition.reset(1);
         duckEnvelope = duckReduction = 0;
+        duckPeakSmoothedGain = 1.;
         meters.duckReductionDb = meters.duckPeakReductionDb = 0;
         duckModeInitialised = false;
         duckBassBands={};duckKickBands={};
@@ -660,7 +663,8 @@ public:
         if (!runSubMono) { subMono.clear(); subMonoCutoff = 0; }
         else if (subMonoCutoff == 0) subMonoCutoff = subMonoTarget;
         const bool monitor = match || !monitorMix.finished() || monitorMix.value() != 0 || !monitorGain.finished() || monitorGain.value() != 1 || !dryMonitorGain.finished();
-        const bool duckEnabled = s.duck && s.active && !(s.tube.enabled && s.tube.audition) && kick && kickChannels > 0;
+        const bool duckHasKey = kick && kickChannels > 0;
+        const bool duckEnabled = s.duck && s.active && !(s.tube.enabled && s.tube.audition) && duckHasKey;
         const double legacyShelfGain = gain(-18.);
         const double deepShelfGain = gain(-maxDuckDepthDb);
         const double peakDuckTarget = duckEnabled && s.duckPeak ? 1. : 0.;
@@ -674,6 +678,9 @@ public:
         duckPeakMix.set(peakDuckTarget,rampSamples);
         const bool runPeakDuck = peakDuckTarget > 0 || !duckPeakMix.finished();
         const double peakDuckCeiling = runPeakDuck ? gain(std::clamp(s.duckPeakCeilingDb,-36.,0.)) : 1.;
+        const double peakDuckAttack = runPeakDuck ? pole(std::clamp(s.duckPeakAttackMs,0.,20.),sampleRate) : 0.;
+        const double peakDuckRelease = runPeakDuck ? pole(std::clamp(s.duckPeakReleaseMs,0.,350.),sampleRate) : 0.;
+        if (duckPeakMix.value()==0. || !duckHasKey) duckPeakSmoothedGain=1.;
         const bool envelopeActive = duckEnabled && (!s.duckPeak || duckPeakMix.value() < 1.);
         const double duckDepth = envelopeActive ? std::clamp(s.duckAmountDb,0.,maxDuckDepthDb) : 0.;
         const bool lowBand = s.duckLowHz > 0;
@@ -992,15 +999,18 @@ public:
                 if (peakMix > 0) {
                     // One shared gain preserves the stereo image, without
                     // treating peaks on opposite sides as overlapping.
-                    const double peakGain = channels == 1
+                    const double targetGain = channels == 1
                         ? peakDuckGain(duckInput[0],std::max(std::abs(k[0]),std::abs(k[1])),peakDuckCeiling)
                         : std::min(peakDuckGain(duckInput[0],k[0],peakDuckCeiling),
                                    peakDuckGain(duckInput[1],k[1],peakDuckCeiling));
+                    duckPeakSmoothedGain=follow(duckPeakSmoothedGain,targetGain,
+                        targetGain<duckPeakSmoothedGain ? peakDuckAttack : peakDuckRelease);
+                    if (std::abs(duckPeakSmoothedGain-targetGain)<1e-9) duckPeakSmoothedGain=targetGain;
                     for (int c=0;c<channels;++c) {
-                        const double limited=duckInput[c]*peakGain;
+                        const double limited=duckInput[c]*duckPeakSmoothedGain;
                         x[c] = peakMix == 1 ? limited : x[c]+peakMix*(limited-x[c]);
                     }
-                    displayedPeakDuckGain=1.+peakMix*(peakGain-1.);
+                    displayedPeakDuckGain=1.+peakMix*(duckPeakSmoothedGain-1.);
                     minimumPeakDuckGain=std::min(minimumPeakDuckGain,displayedPeakDuckGain);
                 }
             }
@@ -1437,6 +1447,7 @@ private:
     double duckShelfHz = 0;
     std::array<double,3> duckBandEnvelope{},duckBandReduction{};
     Ramp duckBandMix, duckPeakMix;
+    double duckPeakSmoothedGain = 1.;
     bool duckModeInitialised = false;
     SubMono subMono;
     Ramp subMonoMix, dryMonitorGain;

@@ -436,7 +436,11 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     addKnob("duck.amount","AMOUNT"," dB",false,{},"Maximum Duck attenuation.");
     addSwitch("duck.peak","PEAK DUCK",{},"Reserve headroom for each kick sample with linked full-band bass gain.");
     addKnob("duck.peakCeiling","CEILING"," dBFS",false,{},
-        "Combined peak target at the Duck stage. When the bass alone is above the ceiling, Duck prevents the kick from adding to that peak.");
+        "Combined peak target at the Duck stage. At 0 ms attack, Duck makes the available room for each kick sample.");
+    addKnob("duck.peakAttack","ATTACK"," ms",false,{},
+        "0 ms reserves headroom immediately. Longer attack softens the onset and may let peaks exceed Ceiling.");
+    addKnob("duck.peakRelease","RELEASE"," ms",false,{},
+        "Controls how quickly the bass returns as the kick leaves more headroom. At 0 ms recovery is immediate.");
     addKnob("duck.attack","ATTACK"," ms",false,{},"Duck attack, 0 to 20 ms.");
     addKnob("duck.release","RELEASE"," ms",false,{},"Duck release in milliseconds.");
     addSwitch("duck.multiband","LOW-BAND",{},"Switch between full-band and low-band ducking.");
@@ -744,6 +748,8 @@ void BassDeamonEditor::layoutMain() {
         knob->resized();
     };
     duckField("duck.attack",{655,timingAttackY,100,26});duckField("duck.release",{655,timingReleaseY,100,26});
+    duckField("duck.peakAttack",control("duck.attack")->getBounds());
+    duckField("duck.peakRelease",control("duck.release")->getBounds());
     place("duck.releaseNote",{655,timingReleaseY,100,26});place("duck.timing",{490,timingReleaseY,128,25});
     duckField("duck.lowHz",{490,timingAttackY,128,25});
 
@@ -817,6 +823,8 @@ void BassDeamonEditor::refreshDisplayPage() {
     duckAdvanced.setVisible(!peakDuck);
     control("duck.multiband")->setVisible(!peakDuck);
     control("duck.peakCeiling")->setVisible(peakDuck);
+    control("duck.peakAttack")->setVisible(peakDuck);
+    control("duck.peakRelease")->setVisible(peakDuck);
     control("duck.amount")->setVisible(!peakDuck && !showDuckAdvanced);
     control("duck.lowHz")->setVisible(!peakDuck && showDuckAdvanced);
     control("duck.attack")->setVisible(!peakDuck);
@@ -1020,13 +1028,11 @@ void BassDeamonEditor::paintConsole(juce::Graphics& g) {
     } else if (processor.parameters.getRawParameterValue("unmask.track")->load()>.5f) {
         console::text(g,"FOCUS "+juce::String(focus,1)+" Hz",{955,512,125,22},12,console::muted);
     }
-    if (!peakDuck) {
-        console::text(g,"ATTACK",{655,timingAttackY-19,100,19},12,console::muted);
-        console::text(g,"RELEASE",{655,timingReleaseY-19,100,19},12,console::muted);
-        if (showDuckAdvanced) {
-            console::text(g,"LOW-BAND FREQUENCY",{490,timingAttackY-19,145,19},12,console::muted);
-            console::text(g,"RELEASE MODE",{490,timingReleaseY-19,128,19},12,console::muted);
-        }
+    console::text(g,"ATTACK",{655,timingAttackY-19,100,19},12,console::muted);
+    console::text(g,"RELEASE",{655,timingReleaseY-19,100,19},12,console::muted);
+    if (!peakDuck && showDuckAdvanced) {
+        console::text(g,"LOW-BAND FREQUENCY",{490,timingAttackY-19,145,19},12,console::muted);
+        console::text(g,"RELEASE MODE",{490,timingReleaseY-19,128,19},12,console::muted);
     }
 
 

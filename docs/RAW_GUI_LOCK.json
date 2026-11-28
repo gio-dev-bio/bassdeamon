@@ -2,10 +2,10 @@
   "reference": "BassDeamon-1.0.8-GUI-Raw.png",
   "reference_library_file_id": "libfile_6aa129ad3fdc8191b97ce0ddaa4e80f9",
   "reference_sha256": "b6b329efc5deeb8a76fa57134dac7c2344da88e9d49db114f3c5edd87bec4da9",
-  "review": "1.0.8 RAW layout reference. Compared RAW Main and Advanced with the previous editor. Reviewed the 24 dB Duck meter and the kick, bass PRE and bass POST overlay with Compare PRE inside Phase Check. Compared the Phase Anchor toolbar and Duck meter with the reviewed Raw layout after testing a quarter-note loop, steady Duck settings and both Duck bands. Peak Duck adds a mode toggle and uses the existing Duck knob position for Ceiling.",
+  "review": "1.0.8 RAW layout reference. Compared RAW Main and Advanced with the previous editor. Reviewed the 24 dB Duck meter and the kick, bass PRE and bass POST overlay with Compare PRE inside Phase Check. Compared the Phase Anchor toolbar and Duck meter with the reviewed Raw layout after testing a quarter-note loop, steady Duck settings and both Duck bands. Peak Duck adds a mode toggle and uses the existing Duck knob position for Ceiling. Peak Duck displays independent Attack and Release beside Ceiling, reviewed in the Raw editor with the classic Main and Advanced pages.",
   "sha256": {
     "Source/ConsoleSkin.h": "322a9b2be7a365950ff7227fcc56ea2863d9a3dd7b0a176c20456111e8043020",
-    "Source/PluginEditor.cpp": "4f39e9c671ae042b4b3527bed3127f6922e42f3235b65cbc5dba5c0510ff3b6e",
+    "Source/PluginEditor.cpp": "4be970dacb48c64b7965dfaea187fdf68f4bd5d4c3ec0f75441da615eea9eb59",
     "Source/PluginEditor.h": "c551dbe5dae50c20def3b34012a6bcb81adc757a70458ba5ce42c6ff4e21cd1d",
     "Source/SpectrumDisplay.h": "0a97be0482d9764d90a56bb96c5e2b90b0d618dc1c23c6115e159254a51fdb22",
     "Assets/RawSteel.png": "edcfca1f15630e0c6d89c32cb925ad28bb17dcb1fcd0c8921223a0023342999c",

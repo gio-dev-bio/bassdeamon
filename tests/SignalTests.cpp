@@ -77,8 +77,42 @@ void verifyPeakDuck() {
                     throw std::runtime_error("Peak Duck did not reserve the expected sample headroom");
             }
         }
+        const int hitSamples=rate*20/1000;
+        const int totalSamples=rate*100/1000;
+        Signal step{std::vector<float>(totalSamples,.25f),
+                    std::vector<float>(totalSamples,-.125f),std::vector<float>(totalSamples)};
+        std::fill_n(step.k.begin(),hitSamples,.75f);
+        for (const auto& [attackMs,releaseMs] : std::array<std::pair<double,double>,3>{{{4,0},{0,16},{4,16}}}) {
+            settings.duckPeakAttackMs=attackMs;
+            settings.duckPeakReleaseMs=releaseMs;
+            const auto wet=process(step,&step.k,&step.k,2,31);
+            const auto partitioned=process(step,&step.k,&step.k,2,511);
+            if (wet.l!=partitioned.l || wet.r!=partitioned.r)
+                throw std::runtime_error("Timed Peak Duck depends on host block size");
+            const double lastHitGain=attackMs>0 ? std::exp(-hitSamples/(.001*attackMs*rate)) : 0.;
+            for (int i=0;i<totalSamples;++i) {
+                const double expected=i<hitSamples
+                    ? (attackMs>0 ? std::exp(-(i+1)/(.001*attackMs*rate)) : 0.)
+                    : (releaseMs>0 ? 1.+(lastHitGain-1.)*std::exp(-(i-hitSamples+1)/(.001*releaseMs*rate)) : 1.);
+                if (std::abs(wet.l[i]-.25*expected)>3e-8 || std::abs(wet.r[i]+.125*expected)>3e-8)
+                    throw std::runtime_error("Peak Duck attack or release has the wrong sample timing");
+            }
+        }
+        settings.duckPeakAttackMs=0;
+        Engine engine;
+        engine.prepare(rate);
+        float bass=.25f, kick=.75f;
+        float* output[]{&bass};
+        const float* key[]{&kick};
+        engine.process(output,1,key,1,1,settings);
+        if (bass!=0) throw std::runtime_error("Peak Duck attack still ramps when set to zero");
+        bass=.25f;
+        engine.process(output,1,nullptr,0,1,settings);
+        if (bass!=.25f) throw std::runtime_error("Peak Duck held reduction after removing the sidechain bus");
+        settings.duckPeakReleaseMs=0;
     }
     std::cout<<"PASS Peak Duck broadband and tonal headroom, mono/stereo linking and block invariance\n";
+    std::cout<<"PASS Peak Duck Attack and Release timing from 44.1 to 192 kHz, immediate bypass without sidechain\n";
 }
 
 void calibrateWithWhiteNoise() {

@@ -3,7 +3,7 @@
 #include <optional>
 
 namespace {
-constexpr std::array<const char*, 77> ids{
+constexpr std::array<const char*, 79> ids{
     "glue.on", "glue.amount", "glue.lock", "phase.on", "phase.invert", "phase.delay",
     "phase.rotate", "phase.frequency", "unmask.on", "unmask.amount", "unmask.delta",
     "glue.agc", "glue.agcLock", "phase.agc", "phase.agcLock", "unmask.agc", "unmask.agcLock",
@@ -12,7 +12,8 @@ constexpr std::array<const char*, 77> ids{
     "tube.on","tube.drive","tube.amount","tube.source","tube.colour","tube.agc","tube.agcLock","tube.audition",
     "glue.timing","glue.attackMs","glue.releaseMs","glue.attackNote","glue.releaseNote",
     "unmask.timing","unmask.attackNote","unmask.releaseNote","view.range","view.hold",
-    "view.spectrum","view.minHz","view.maxHz","unmask.attenuation","unmask.controlDb","unmask.stereoMode","unmask.focusMinHz","unmask.focusMaxHz","kickEq.on","kickEq.frequency","kickEq.cut","subMono.on","subMono.hz","duck.on","duck.amount","duck.attack","duck.release","duck.timing","duck.releaseNote","tube.oversampling","duck.multiband","duck.body","duck.punch","duck.click","phase.angle","duck.lowHz","balance.trim","balance.lowHz","balance.splitHz","balance.highHz","unmask.kickReferenceHz","duck.peak","duck.peakCeiling"};
+    "view.spectrum","view.minHz","view.maxHz","unmask.attenuation","unmask.controlDb","unmask.stereoMode","unmask.focusMinHz","unmask.focusMaxHz","kickEq.on","kickEq.frequency","kickEq.cut","subMono.on","subMono.hz","duck.on","duck.amount","duck.attack","duck.release","duck.timing","duck.releaseNote","tube.oversampling","duck.multiband","duck.body","duck.punch","duck.click","phase.angle","duck.lowHz","balance.trim","balance.lowHz","balance.splitHz","balance.highHz","unmask.kickReferenceHz",
+    "duck.peak","duck.peakCeiling","duck.peakAttack","duck.peakRelease"};
 }
 
 BassDeamonProcessor::BassDeamonProcessor()
@@ -38,9 +39,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout BassDeamonProcessor::layout(
     const auto boolean = [&](const char* id, const char* name, bool initial) {
         p.add(std::make_unique<juce::AudioParameterBool>(juce::ParameterID{id, 1}, name, initial));
     };
-    const auto continuous = [&](const char* id, const char* name, float lo, float hi, float initial) {
+    const auto continuous = [&](const char* id, const char* name, float lo, float hi, float initial, float step=.001f) {
         p.add(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{id, 1}, name,
-              juce::NormalisableRange<float>(lo, hi, 0.001f), initial));
+              juce::NormalisableRange<float>(lo, hi, step), initial));
     };
     boolean("glue.on", "GLUE active", true);
     continuous("glue.amount", "GLUE amount", 0, 1, 0.35f);
@@ -122,6 +123,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout BassDeamonProcessor::layout(
     continuous("balance.highHz","Balance high edge (Hz)",80,300,150);
     boolean("duck.peak", "Peak Duck", false);
     continuous("duck.peakCeiling", "Peak Duck ceiling (dBFS)", -36, 0, float(bassdeamon::defaultPeakDuckCeilingDb));
+    continuous("duck.peakAttack", "Peak Duck attack (ms)", 0, 20, 0, .01f);
+    continuous("duck.peakRelease", "Peak Duck release (ms)", 0, 350, 0, .01f);
     return p;
 }
 
@@ -186,6 +189,7 @@ bassdeamon::Settings BassDeamonProcessor::readSettings(bool proposal) const noex
     s.matchEnabled = compareMatch.load(std::memory_order_relaxed);
     s.active=value(18)>.5f;
     s.duckPeak=value(75)>.5f; s.duckPeakCeilingDb=value(76);
+    s.duckPeakAttackMs=value(77); s.duckPeakReleaseMs=value(78);
     s.tube.enabled=value(26)>.5f;s.tube.driveDb=value(27);s.tube.amount=value(28);
     s.tube.sourceHz=value(29);s.tube.colour=value(30);s.tube.autoGain=value(31)>.5f;
     s.tube.gainLock=value(32)>.5f;s.tube.audition=value(33)>.5f; s.tube.oversampling=value(63)>.5f?4:2;
@@ -725,7 +729,7 @@ void BassDeamonProcessor::setStateInformation(const void* data, int bytes) {
                     param->setValueNotifyingHost(param->getDefaultValue());
                 }
             const auto incoming = juce::ValueTree::fromXml(*xml);
-            for (const auto* id : {"duck.peak","duck.peakCeiling"}) {
+            for (const auto* id : {"duck.peak","duck.peakCeiling","duck.peakAttack","duck.peakRelease"}) {
                 if (incoming.getChildWithProperty("id",id).isValid()) continue;
                 auto* parameter=parameters.getParameter(id);
                 parameter->setValueNotifyingHost(parameter->getDefaultValue());

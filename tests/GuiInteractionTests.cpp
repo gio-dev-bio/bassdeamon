@@ -108,7 +108,7 @@ int interactionTests(){
         for (auto* node=legacy->getFirstChildElement();node!=nullptr;) {
             auto* next=node->getNextElement();
             const auto id=node->getStringAttribute("id");
-            if (id=="duck.peak" || id=="duck.peakCeiling") legacy->removeChildElement(node,true);
+            if (id.startsWith("duck.peak")) legacy->removeChildElement(node,true);
             node=next;
         }
         juce::MemoryBlock legacyState;
@@ -117,10 +117,14 @@ int interactionTests(){
         peakButton->setToggleState(true,juce::sendNotificationSync);
         set("duck.peakCeiling",-12);
         gui->refreshDisplayPage();
+        auto* peakAttack=static_cast<BassDeamonEditor::Knob*>(gui->control("duck.peakAttack"));
+        auto* peakRelease=static_cast<BassDeamonEditor::Knob*>(gui->control("duck.peakRelease"));
         ensure(processor->parameters.getRawParameterValue("duck.peak")->load()==1 &&
                gui->control("duck.peakCeiling")->isVisible() && !gui->control("duck.amount")->isVisible() &&
+               peakAttack->isVisible() && peakRelease->isVisible() &&
+               peakAttack->slider.getValue()==0 && peakRelease->slider.getValue()==0 &&
                !gui->control("duck.attack")->isVisible() && !gui->control("duck.multiband")->isVisible(),
-               "Peak Duck did not bind its mode and ceiling to the editor");
+               "Peak Duck did not expose its ceiling and independent zero-default timings");
         processor->prepareToPlay(rate,256);
         buffer.clear();
         for (int n=0;n<256;++n) buffer.setSample(0,n,-.2f);
@@ -134,15 +138,44 @@ int interactionTests(){
         ensure(gui->duckGr>=239.95f && processor->duckReduction.load()==0,
                "Peak Duck meter lost a one-sample mute");
 
+        peakAttack->slider.setValue(4,juce::sendNotificationSync);
+        peakRelease->slider.setValue(16,juce::sendNotificationSync);
+        processor->prepareToPlay(rate,256);
+        buffer.clear();
+        for (int n=0;n<256;++n) buffer.setSample(0,n,.25f);
+        for (int n=0;n<128;++n) buffer.setSample(1,n,.75f);
+        processor->processBlock(buffer,midi);
+        ensure(buffer.getSample(0,0)>.24f && buffer.getSample(0,127)<.13f &&
+               buffer.getSample(0,128)<.14f && buffer.getSample(0,255)>buffer.getSample(0,128),
+               "The Peak Duck controls did not change the real onset and recovery");
+
         juce::MemoryBlock peakState;
         processor->getStateInformation(peakState);
+        auto immediate=BassDeamonProcessor::getXmlFromBinary(peakState.getData(),int(peakState.getSize()));
+        ensure(bool(immediate),"Could not read Peak Duck preset");
+        for (auto* node=immediate->getFirstChildElement();node!=nullptr;) {
+            auto* next=node->getNextElement();
+            const auto id=node->getStringAttribute("id");
+            if (id=="duck.peakAttack" || id=="duck.peakRelease") immediate->removeChildElement(node,true);
+            node=next;
+        }
+        juce::MemoryBlock immediateState;
+        BassDeamonProcessor::copyXmlToBinary(*immediate,immediateState);
+        processor->setStateInformation(immediateState.getData(),int(immediateState.getSize()));
+        ensure(processor->parameters.getRawParameterValue("duck.peak")->load()==1 &&
+               processor->parameters.getRawParameterValue("duck.peakAttack")->load()==0 &&
+               processor->parameters.getRawParameterValue("duck.peakRelease")->load()==0,
+               "A previous Peak Duck preset inherited the new timings");
         processor->setStateInformation(legacyState.getData(),int(legacyState.getSize()));
         gui->refreshDisplayPage();
         ensure(processor->parameters.getRawParameterValue("duck.peak")->load()==0 &&
                std::abs(processor->parameters.getRawParameterValue("duck.peakCeiling")->load()+6)<.001f &&
-               gui->control("duck.amount")->isVisible(),"Old sessions inherited the Peak Duck settings");
+               gui->control("duck.amount")->isVisible() && gui->control("duck.attack")->isVisible() &&
+               !peakAttack->isVisible() && !peakRelease->isVisible(),"Old sessions inherited the Peak Duck settings");
         processor->setStateInformation(peakState.getData(),int(peakState.getSize()));
         ensure(processor->parameters.getRawParameterValue("duck.peak")->load()==1 &&
+               std::abs(processor->parameters.getRawParameterValue("duck.peakAttack")->load()-4)<.001f &&
+               std::abs(processor->parameters.getRawParameterValue("duck.peakRelease")->load()-16)<.001f &&
                std::abs(processor->parameters.getRawParameterValue("duck.peakCeiling")->load()+12)<.001f,
                "Peak Duck state did not round trip");
         std::cout<<"PASS Peak Duck editor, real headroom and gain meter, and backward-compatible state\n";
