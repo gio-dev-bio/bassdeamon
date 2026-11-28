@@ -45,24 +45,27 @@ int main(){try{
     check(stereo.monoCheck.correlationValid && stereo.monoCheck.correlation==-1 &&
           stereo.monoCheck.foldLossDb<=-79.99,"bass mono check included the kick or missed cancellation");
     {
-        enum class Profile { stable, opposite, drifting, otherNote, silent, audition, noise, automation };
+        enum class Profile { stable, opposite, sparse, single, drifting, otherNote, silent, audition, noise, automation };
         const auto measurePhase=[](double rate,double reference,Profile profile) {
             BeatScope scope;
             scope.prepare(rate);
             scope.setPhaseFrequency(reference);
             scope.setPhaseCheckEnabled(true);
             std::mt19937 random(78096);
-            for (size_t n=0;n<=size_t(2*rate);++n) {
+            const bool sparse=profile==Profile::sparse;
+            for (size_t n=0;n<=size_t((sparse?4.:2.)*rate);++n) {
                 const double time=double(n)/rate;
-                const double hit=std::fmod(time,.5);
+                const double hit=sparse?std::fmod(time+.87,1.):std::fmod(time,.5);
                 const double offset=profile==Profile::opposite?180:profile==Profile::drifting?120*int(time*2):50;
                 const double frequency=reference+(profile==Profile::otherNote?20:0);
-                const float kick=float(.44*std::exp(-hit*22)*std::sin(2*pi*reference*hit));
+                const float kick=(sparse && hit>.10) || (profile==Profile::single && time>.5)
+                    ?0.f:float(.44*std::exp(-hit*(profile==Profile::single?12:22))*std::sin(2*pi*reference*hit));
                 float bass=float(.25*std::sin(2*pi*frequency*hit+offset*pi/180));
                 if (profile==Profile::silent) bass=0;
                 if (profile==Profile::noise) bass=.2f*float(double(random())/4294967295.*2-1);
                 AnalysisFrame frame;
-                frame.beat=time*2;
+                // Simulate a coarse host PPQ clock while walking real audio.
+                frame.beat=sparse?std::floor(time*64)/32:time*2;
                 frame.kick={kick,kick};
                 frame.post={bass,bass};
                 frame.wetOutput=profile!=Profile::audition;
@@ -78,6 +81,11 @@ int main(){try{
             const auto opposite=measurePhase(rate,reference,Profile::opposite);
             check(opposite.stable && std::abs(std::abs(opposite.anchorDegrees)-180)<4,
                   "Phase Anchor lost polarity cancellation at the signed angle boundary");
+            const auto sparse=measurePhase(rate,reference,Profile::sparse);
+            check(sparse.stable && std::abs(sparse.anchorDegrees-50)<6,
+                  "Phase Anchor discarded valid hits during empty beats or quantized PPQ");
+            const auto single=measurePhase(rate,reference,Profile::single);
+            check(single.valid && !single.stable,"Phase Anchor counted the tail of a single hit as a new kick");
             for (const auto profile : {Profile::drifting,Profile::otherNote,Profile::silent,
                                       Profile::audition,Profile::noise,Profile::automation}) {
                 const auto rejected=measurePhase(rate,reference,profile);

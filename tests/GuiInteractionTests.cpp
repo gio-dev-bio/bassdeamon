@@ -260,7 +260,7 @@ int interactionTests(){
         ensure(gui->face.getComponentAt(gui->phaseAnchorButton.getBounds().getCentre())==&gui->phaseAnchorButton,
                "The Phase Anchor hit target is covered");
         gui->phaseAnchorButton.onClick();
-        ensure(!gui->phaseAnchorButton.isEnabled() &&
+        ensure(gui->phaseAnchorStatus.getText()=="PHASE ANCHOR APPLIED" && !gui->phaseAnchorRequest &&
                !processor->applyPhaseAnchor(previous.anchorDegrees,reference,previous.revision),
                "An old Phase Anchor reading could be applied twice");
         ensure(get("phase.on")==1 && get("phase.delay")==0 && get("phase.invert")==0 && get("phase.rotate")==0,
@@ -304,8 +304,69 @@ int interactionTests(){
                "Anchor failed to correct the repeated pitch-swept kick");
         set("view.hold",1);
         gui->refreshDisplayPage();
-        ensure(!gui->phaseAnchorButton.isEnabled() && gui->phaseAnchorStatus.getText()=="RELEASE HOLD TO MEASURE",
+        gui->phaseAnchorButton.onClick();
+        ensure(!gui->phaseAnchorRequest && gui->phaseAnchorStatus.getText()=="RELEASE HOLD TO MEASURE",
                "The frozen scope allowed applying Phase Anchor");
+        set("view.hold",0);
+        set("unmask.on",0);set("unmask.delta",1);set("duck.on",0);set("phase.on",0);
+        head.loopBeats=0;
+        head.time=double(index)/rate;
+        buffer.clear();
+        processor->processBlock(buffer,midi);
+        index+=block;
+        gui->refreshVisuals(double(index)*1000/rate);
+        ensure(gui->phaseAnchorButton.isEnabled() && processor->canApplyPhaseAnchor(),
+               "The inactive Unmask DELTA switch blocked the Phase Anchor control");
+        gui->phaseAnchorButton.onClick();
+        ensure(gui->phaseAnchorRequest.has_value() && gui->phaseAnchorButton.getToggleState() &&
+               gui->phaseAnchorStatus.getText().startsWith("LISTENING") &&
+               get("phase.on")==0,"The Phase Anchor click could not start a scan before the first kick");
+        set("view.maxHz",1600);
+        const int scanStart=index;
+        for (int b=0;b<420;++b) {
+            head.time=double(index)/rate;
+            for (int n=0;n<block;++n,++index) {
+                const double age=std::fmod(double(index-scanStart)/rate+.87,1.);
+                const double phase=2*bassdeamon::pi*reference*age;
+                buffer.setSample(0,n,float(.25*std::sin(phase+.85)));
+                buffer.setSample(1,n,age<.1?float(.45*std::exp(-age*28)*std::sin(phase)):0.f);
+            }
+            processor->processBlock(buffer,midi);
+            if (b%6==0) gui->refreshVisuals(double(index)*1000/rate);
+        }
+        gui->refreshVisuals(double(index)*1000/rate);
+        ensure(!gui->phaseAnchorRequest && gui->phaseAnchorStatus.getText()=="PHASE ANCHOR APPLIED" &&
+               get("phase.on")==1 && std::abs(get("phase.angle")+50)<7 &&
+               std::abs(gui->visibleScope.phaseCheck.degrees)<6,
+               "One click did not align the sparse, off-grid kicks against the processed bass");
+        ensure(processor->undoEdit() && get("phase.on")==0,
+               "Undo did not restore the state before the queued Phase Anchor");
+        juce::MemoryBlock recalled;
+        processor->getStateInformation(recalled);
+        gui->phaseAnchorButton.onClick();
+        ensure(gui->phaseAnchorRequest.has_value(),"Phase Anchor could not be armed on the next attempt");
+        processor->setStateInformation(recalled.getData(),int(recalled.getSize()));
+        gui->refreshDisplayPage();
+        ensure(!gui->phaseAnchorRequest && get("phase.on")==0,
+               "A queued Phase Anchor survived session recall");
+        head.playing=false;
+        buffer.clear();
+        processor->processBlock(buffer,midi);
+        index+=block;
+        const double stoppedClock=double(index)*1000/rate+40;
+        gui->refreshVisuals(stoppedClock);
+        gui->phaseAnchorButton.onClick();
+        ensure(gui->phaseAnchorRequest.has_value(),"Phase Anchor could not wait for playback");
+        gui->refreshVisuals(stoppedClock+10100);
+        ensure(!gui->phaseAnchorRequest && get("phase.on")==0 &&
+               gui->phaseAnchorStatus.getText()=="NO KICK SIDECHAIN / PRESS PLAY",
+               "An empty scan did not expire with a sidechain status");
+        gui->phaseAnchorButton.onClick();
+        ensure(gui->phaseAnchorRequest.has_value(),"An expired scan blocked a new Phase Anchor request");
+        gui->phaseAnchorButton.onClick();
+        ensure(!gui->phaseAnchorRequest && !gui->phaseAnchorButton.getToggleState(),
+               "Clicking again did not cancel the pending Phase Anchor scan");
+        std::cout<<"PASS Phase Anchor click-to-scan on sparse kicks, inactive DELTA, and cancellation on session recall\n";
         std::cout<<"PASS real Phase Check overlay and one-shot Phase Anchor on a quarter-note loop, with Duck/Unmask, pitch sweep and undo\n";
     }
     // Changing the display must leave every output sample and every audio

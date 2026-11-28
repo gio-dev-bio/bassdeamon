@@ -149,6 +149,7 @@ private:
     unsigned captureGeneration = 0; // published with CaptureState::ready
     float captureStartFrequency = 0;
     int powerParameterIndex = -1;
+    std::array<int,4> phaseCheckVisualParameters{};
     std::array<std::atomic<float>*,parameterCount> raw{};
     void discardKickEqLearn() noexcept;
     void discardPhaseLearn() noexcept;

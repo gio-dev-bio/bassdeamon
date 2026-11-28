@@ -71,7 +71,6 @@ public:
         preCheckAnalyzer.reset();
         phaseCheck={};
         phaseCheckPre={};
-        checkStartedOnBeat=false;
     }
     void setPhaseFrequency(double hz) noexcept {
         if (hz==phaseHz) return;
@@ -85,7 +84,6 @@ public:
         preCheckAnalyzer.prepare(rate,hz);
         phaseCheck={};
         phaseCheckPre={};
-        checkStartedOnBeat=false;
     }
     void setSubFrequency(double hz) noexcept { for (auto& filter : subFilters) filter.setCutoff(hz,rate); }
     uint64_t completed=0;double milliseconds=500;
@@ -101,7 +99,6 @@ public:
         for (auto& filter : phaseFilters) filter.z1=filter.z2=0;
         checkAnalyzer.reset();
         preCheckAnalyzer.reset();
-        checkStartedOnBeat=false;
         reset();
         if (!hold) {
             low={};high={};completed=0;milliseconds=500;
@@ -120,16 +117,6 @@ public:
         const bool wrapped=nextCycle==cycle && lastBeat-beat>step*2;
         if(nextCycle!=cycle || wrapped){
             const bool complete=valid&&lastBin>=size-2&&!hold;
-            if (checkEnabled) {
-                const bool checkComplete=complete&&checkStartedOnBeat;
-                const auto post=checkAnalyzer.finishBeat(checkComplete);
-                const auto pre=preCheckAnalyzer.finishBeat(checkComplete);
-                if (!hold) {
-                    phaseCheck=post;
-                    phaseCheckPre=pre;
-                }
-                checkStartedOnBeat=bin==0;
-            }
             if(complete){
                 low=buildingLow;high=buildingHigh;++completed;milliseconds=60000/tempo;
                 monoCheck=stereoPower.measure();
@@ -154,6 +141,10 @@ public:
         if (checkEnabled) {
             checkAnalyzer.add(phaseBass,phaseKick,f.phaseRevision,f.wetOutput);
             preCheckAnalyzer.add(phaseBassPre,phaseKick,f.phaseRevision,f.wetOutput);
+            if (!hold) {
+                phaseCheck=checkAnalyzer.result();
+                phaseCheckPre=preCheckAnalyzer.result();
+            }
         }
         if (f.phaseValid) {
             const double off=phaseFilters[0].tick(f.phase[0]), on=phaseFilters[1].tick(f.phase[1]);
@@ -200,7 +191,7 @@ private:
     std::array<double,5> phaseEnergy{};
     std::array<PhaseBand,3> phaseFilters{};
     PhaseCheck checkAnalyzer, preCheckAnalyzer;
-    bool checkEnabled=false,checkStartedOnBeat=false;
+    bool checkEnabled=false;
     StereoPower stereoPower, subPower;
     std::array<SubMono,2> subFilters;
     double rate=48000,fallback=0,lastBeat=-1;int64_t cycle=-1;size_t lastBin=0;bool valid=false;

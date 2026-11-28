@@ -700,17 +700,19 @@ void BassDeamonEditor::layoutMain() {
     phaseZoomButton.setTooltip("Zoom to the strongest kick in this quarter note. All traces keep the same timing.");
     phaseZoomButton.onClick=[this]{face.repaint();};
     phaseAnchorButton.setBounds(996,182,145,26);
-    phaseAnchorButton.setTooltip("Apply a fixed rotation at REF after three consistent hits. Enables Phase if needed. Undo restores the previous settings.");
+    phaseAnchorButton.setTooltip("Scan kick and bass and apply a fixed rotation at REF when the phase is repeatable. Click again to cancel the scan or use Undo after applying.");
     phaseAnchorStatus.setBounds(736,136,408,26);
     phaseAnchorStatus.setFont(console::font(13));
     phaseAnchorStatus.setJustificationType(juce::Justification::centredRight);
     phaseAnchorStatus.setInterceptsMouseClicks(false,false);
     face.addAndMakeVisible(phaseAnchorStatus);
     phaseAnchorButton.onClick=[this] {
-        const auto& measurement=visibleScope.phaseCheck;
-        if (phaseCheckEnabled.load() && phaseCheckIsCurrent(measurement) && measurement.stable &&
-            processor.applyPhaseAnchor(measurement.anchorDegrees,measurement.referenceHz,measurement.revision))
-            refreshDisplayPage();
+        if (!phaseCheckEnabled.load()) return;
+        phaseAnchorFeedback.clear();
+        if (phaseAnchorRequest) phaseAnchorRequest.reset();
+        else if (processor.canApplyPhaseAnchor())
+            phaseAnchorRequest=PhaseAnchorRequest{processor.phaseCheckRevision(),lastMetersPoll+10000.};
+        refreshPhaseAnchor(true);
         face.repaint();
     };
     rotationKnob->setBounds(365,190,138,145);
@@ -793,23 +795,7 @@ void BassDeamonEditor::refreshDisplayPage() {
     scopeCompareButton.setVisible(scopePage);
     phaseCheckButton.setVisible(scopePage);
     phaseZoomButton.setVisible(checkPage);
-    phaseAnchorButton.setVisible(checkPage);
-    phaseAnchorStatus.setVisible(checkPage);
-    if (checkPage) {
-        const auto& measurement=visibleScope.phaseCheck;
-        const bool live=processor.canApplyPhaseAnchor();
-        const bool current=phaseCheckIsCurrent(measurement);
-        const bool ready=live && current && measurement.stable && std::abs(measurement.anchorDegrees)>=.5;
-        phaseAnchorButton.setEnabled(ready);
-        const char* status="PLAY KICK + BASS";
-        if (processor.parameters.getRawParameterValue("view.hold")->load()>.5f) status="RELEASE HOLD TO MEASURE";
-        else if (!live) status="RETURN TO PROCESSED PLAYBACK";
-        else if (current && measurement.stable) status=ready?"READY TO APPLY":"ALIGNED AT REF";
-        else if (current) status="WAITING FOR CONSISTENT HITS";
-        else if (visibleScope.completed>0)
-            status=processor.kickPeak.load()<.003f?"NO KICK SIDECHAIN":"WAITING FOR SHARED LOW END AT REF";
-        phaseAnchorStatus.setText(status,juce::dontSendNotification);
-    } else phaseAnchorButton.setEnabled(false);
+    refreshPhaseAnchor(checkPage);
     for (auto* item : phaseControls) item->setVisible(showPhaseAdvanced);
     const bool legacy=processor.parameters.getRawParameterValue("phase.rotate")->load()>.5f;
     rotationKnob->setVisible(showPhaseAdvanced);
@@ -832,6 +818,51 @@ void BassDeamonEditor::refreshDisplayPage() {
     const bool sync=processor.parameters.getRawParameterValue("duck.timing")->load()>.5f;
     control("duck.release")->setVisible(!peakDuck && !sync);
     control("duck.releaseNote")->setVisible(!peakDuck && sync);
+}
+
+void BassDeamonEditor::refreshPhaseAnchor(bool visible) {
+    phaseAnchorButton.setVisible(visible);
+    phaseAnchorButton.setEnabled(visible);
+    phaseAnchorStatus.setVisible(visible);
+    if (!visible) {
+        phaseAnchorRequest.reset();
+        phaseAnchorFeedback.clear();
+        return;
+    }
+
+    const auto& measurement=visibleScope.phaseCheck;
+    const bool stable=phaseCheckIsCurrent(measurement) && measurement.stable;
+    const bool aligned=stable && std::abs(measurement.anchorDegrees)<.5;
+    const char* blocked=nullptr;
+    if (processor.parameters.getRawParameterValue("view.hold")->load()>.5f) blocked="RELEASE HOLD TO MEASURE";
+    else if (processor.displayBypassed()) blocked="ENABLE PLUGIN PROCESSING";
+    else if (processor.learnStatus.load()==1 || processor.learnStatus.load()==7) blocked="PHASE LEARN IN PROGRESS";
+    else if (!processor.canApplyPhaseAnchor()) blocked="RETURN TO PROCESSED PLAYBACK";
+
+    if (phaseAnchorRequest) {
+        if (blocked) {
+            phaseAnchorRequest.reset();
+        } else if (phaseAnchorRequest->revision!=processor.phaseCheckRevision()) {
+            phaseAnchorFeedback="SIGNAL CHANGED / SCAN AGAIN";
+            phaseAnchorRequest.reset();
+        } else if (lastMetersPoll>=phaseAnchorRequest->deadline) {
+            phaseAnchorFeedback=processor.kickPeak.load()<.003f?"NO KICK SIDECHAIN / PRESS PLAY":"NO STABLE LOW-END MATCH AT REF";
+            phaseAnchorRequest.reset();
+        } else if (stable && (aligned || processor.applyPhaseAnchor(measurement.anchorDegrees,measurement.referenceHz,measurement.revision))) {
+            phaseAnchorFeedback=aligned?"ALIGNED AT REF":"PHASE ANCHOR APPLIED";
+            phaseAnchorRequest.reset();
+        }
+    }
+
+    phaseAnchorButton.setButtonText(phaseAnchorRequest?"CANCEL ANCHOR":"PHASE ANCHOR");
+    phaseAnchorButton.setToggleState(phaseAnchorRequest.has_value(),juce::dontSendNotification);
+    juce::String status;
+    if (blocked) status=blocked;
+    else if (phaseAnchorRequest) status="LISTENING / PLAY KICK + BASS";
+    else if (phaseAnchorFeedback.isNotEmpty()) status=phaseAnchorFeedback;
+    else if (stable) status=aligned?"ALIGNED AT REF":"READY TO APPLY";
+    else status="CLICK PHASE ANCHOR TO SCAN";
+    phaseAnchorStatus.setText(status,juce::dontSendNotification);
 }
 
 bool BassDeamonEditor::phaseCheckIsCurrent(const bassdeamon::PhaseCheckResult& measurement) const noexcept {

@@ -29,6 +29,9 @@ BassDeamonProcessor::BassDeamonProcessor()
     for (auto& v : spectrumKick) v.store(-120);
     parameters.copyState();undoManager.clearUndoHistory();
     powerParameterIndex=parameters.getParameter("global.on")->getParameterIndex();
+    constexpr std::array visualIds{"view.range","view.spectrum","view.minHz","view.maxHz"};
+    for (size_t i=0;i<visualIds.size();++i)
+        phaseCheckVisualParameters[i]=parameters.getParameter(visualIds[i])->getParameterIndex();
     for(auto* parameter:getParameters())parameter->addListener(this);
     startTimerHz(30);
 }
@@ -330,7 +333,7 @@ void BassDeamonProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         const int channels=bass.getNumChannels();
         std::array<bassdeamon::PhaseTap,chunkSize> phaseTap{};
         const bool phaseScope=phaseScopeEnabled.load(std::memory_order_relaxed) && settings.active && settings.phase && sideChannels>0;
-        const bool normalOutput = !settings.auditionDry && !settings.delta
+        const bool normalOutput = !settings.auditionDry && !(settings.unmask && settings.delta)
             && !(settings.tube.enabled && settings.tube.audition);
         for(int offset=0;offset<bass.getNumSamples();offset+=chunkSize){
             const int count=std::min(chunkSize,bass.getNumSamples()-offset);
@@ -689,6 +692,7 @@ void BassDeamonProcessor::setStateInformation(const void* data, int bytes) {
     cancelAutoMix();
     if (auto xml = getXmlFromBinary(data, bytes)) {
         if (xml->hasTagName(parameters.state.getType()) && xml->getIntAttribute("schemaVersion", 1) <= 12) {
+            invalidatePhaseCheck();
             discardPhaseLearn();
             discardKickEqLearn();
             if (xml->getIntAttribute("schemaVersion", 1) < 8) {
@@ -831,7 +835,8 @@ bool BassDeamonProcessor::undoEdit(){refreshHistory();return undoManager.undo();
 bool BassDeamonProcessor::redoEdit(){refreshHistory();return undoManager.redo();}
 
 void BassDeamonProcessor::parameterValueChanged(int index,float value) {
-    invalidatePhaseCheck();
+    if (std::find(phaseCheckVisualParameters.begin(),phaseCheckVisualParameters.end(),index)==phaseCheckVisualParameters.end())
+        invalidatePhaseCheck();
     // The host may stop invoking processBlock while the transport is idle.
     // Cancel queued analyses when Power changes, even between callbacks.
     if (index==powerParameterIndex && value<.5f) {
@@ -859,7 +864,7 @@ void BassDeamonProcessor::applyBalanceTrim(float db) {
 bool BassDeamonProcessor::canApplyPhaseAnchor() const noexcept {
     const auto settings=readSettings();
     return !displayBypassed() && getSampleRate()>0 &&
-           !settings.auditionDry && !settings.delta && !(settings.tube.enabled && settings.tube.audition) &&
+           !settings.auditionDry && !(settings.unmask && settings.delta) && !(settings.tube.enabled && settings.tube.audition) &&
            autoAudition.load()==0 && !balancePreviewActive.load() && raw[43]->load()<.5f &&
            phaseLearnRequest.load()==0 && phaseLearnResult.load()==0 && learnStatus.load()!=1;
 }

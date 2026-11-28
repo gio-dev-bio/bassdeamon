@@ -49,6 +49,7 @@ private:
     void layoutMain();
     void layoutUnmask();
     void refreshDisplayPage();
+    void refreshPhaseAnchor(bool visible);
     bool phaseCheckIsCurrent(const bassdeamon::PhaseCheckResult&) const noexcept;
     juce::Component* control(const char* id);
     juce::TextButton analyzerTab{"ANALYZER"}, scopeTab{"SCOPE"};
@@ -103,6 +104,9 @@ private:
     juce::TextButton phaseScopeButton{"PHASE A/B"};
     juce::TextButton phaseCheckButton{"PHASE CHECK"}, phaseZoomButton{"KICK ZOOM"}, phaseAnchorButton{"PHASE ANCHOR"};
     juce::Label phaseAnchorStatus;
+    struct PhaseAnchorRequest { uint32_t revision; double deadline; };
+    std::optional<PhaseAnchorRequest> phaseAnchorRequest;
+    juce::String phaseAnchorFeedback;
     std::atomic<bool> phaseCheckEnabled{false};
     juce::Slider phaseReference, phaseAngle;
     juce::ToggleButton phaseAutoReference{"AUTO REF"};
