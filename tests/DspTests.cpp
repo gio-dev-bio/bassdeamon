@@ -400,6 +400,8 @@ int main() {
             require(std::abs(change(fundamental * 2) + 4) < .12 && change(fundamental * 3) > -.6,
                     "Unmask did not isolate the severe upper overlap");
             const auto response = detector.unmaskResponse(focused, 1);
+            require(response.centreHz == detector.getMeters().focusHz && std::abs(response.upperCentreHz - 2 * fundamental) < 1.5,
+                    "Unmask response did not identify both active filter centres");
             require(std::abs(response.gainDb(fundamental, sr) - change(fundamental)) < .25 &&
                     std::abs(response.gainDb(fundamental * 2, sr) - change(fundamental * 2)) < .08,
                     "Unmask spectrum curve differs from the actual focused cut");
@@ -461,6 +463,86 @@ int main() {
             require(std::abs(db(rms(wet, sr) / rms(duckOnly, sr))) < .05, "Unmask recut a fundamental already cleared by Duck");
         }
         std::cout << "PASS Unmask exact fundamental / light and severe harmonic overlap / post-Duck overlap\n";
+
+        for (double sr : {44100., 48000., 96000.}) {
+            constexpr double root = 55, shared = 116, bassOnly = 183;
+            const int length = static_cast<int>(sr * 2);
+            auto bass = tone(length, root, .30, sr);
+            auto kick = tone(length, root, .22, sr);
+            const auto upperBass = tone(length, shared, .32, sr);
+            const auto upperKick = tone(length, shared, .24, sr);
+            const auto unshared = tone(length, bassOnly, .12, sr);
+            for (int n = 0; n < length; ++n) {
+                bass[n] += upperBass[n] + unshared[n];
+                kick[n] += upperKick[n];
+            }
+            Settings focused = bypass();
+            focused.unmask = focused.unmaskDirect = true;
+            focused.kickReferenceHz = root;
+            focused.unmaskAttenuationDb = 24;
+            focused.duck = focused.duckPeak = true;
+            focused.duckPeakCeilingDb = -3;
+            auto duckOnly = focused;
+            duckOnly.unmask = false;
+            Engine detector, baseline;
+            detector.prepare(sr);
+            baseline.prepare(sr);
+            auto wet = bass, dry = bass;
+            render(detector, wet, &kick, focused, 127);
+            render(baseline, dry, &kick, duckOnly, 512);
+
+            const auto response = detector.unmaskResponse(focused, 1);
+            const auto change = [&](double frequency) {
+                const auto steady = static_cast<size_t>(sr);
+                return db(projection(wet, frequency, steady, sr) / projection(dry, frequency, steady, sr));
+            };
+            const double upperCut = change(shared);
+            require(std::abs(response.centreHz - root) < .1 && std::abs(response.upperCentreHz - shared) < 1.5,
+                    "Second Unmask bell missed an off-harmonic overlap after Peak Duck");
+            require(upperCut < -.9 && upperCut > -4.1 && std::abs(response.gainDb(shared, sr) - upperCut) < .20,
+                    "Off-harmonic Unmask curve and audio disagree or exceed the upper cut budget");
+
+            // A restricted range or a kick without the upper partial must
+            // leave just the primary bell, even with a strong upper bass tone.
+            focused.unmaskFocusMaxHz = 110;
+            detector.prepare(sr);
+            wet = bass;
+            render(detector, wet, &kick, focused, 127);
+            require(detector.unmaskResponse(focused, 1).upperCentreHz == 0,
+                    "Second Unmask bell appeared outside the focus range");
+            focused.unmaskFocusMaxHz = 250;
+            detector.prepare(sr);
+            wet = bass;
+            const auto rootOnly = tone(length, root, .22, sr);
+            render(detector, wet, &rootOnly, focused, 127);
+            require(detector.unmaskResponse(focused, 1).upperCentreHz == 0,
+                    "Second Unmask bell followed an upper tone present only in the bass");
+            std::cout << "PASS second Unmask bell " << sr << " Hz: " << response.upperCentreHz
+                      << " Hz, " << upperCut << " dB after Peak Duck\n";
+        }
+
+        for (double sr : {44100., 48000., 96000.}) {
+            for (double frequency : {36., 53., 67., 83.}) {
+                Engine detector;
+                detector.prepare(sr);
+                Settings focused = bypass();
+                focused.unmask = focused.unmaskDirect = true;
+                focused.unmaskAttenuationDb = 24;
+                const int length = static_cast<int>(sr * 3);
+                const auto bass = tone(length, frequency, .5, sr);
+                const auto kick = tone(length, frequency, .3, sr);
+                auto wet = bass;
+                render(detector, wet, &kick, focused, 127);
+                const auto steady = static_cast<size_t>(sr * 2);
+                const double change = db(projection(wet, frequency, steady, sr) /
+                                         projection(bass, frequency, steady, sr));
+                const auto response = detector.unmaskResponse(focused, 1);
+                require(std::abs(response.centreHz - frequency) < frequency * .024, "Automatic bell missed an off-grid overlap");
+                require(change < -5.4 && change > -6.1, "Off-grid focus lost depth or exceeded the unlearned ceiling");
+                require(std::abs(response.gainDb(frequency, sr) - change) < .15, "Off-grid response differs from the audio cut");
+            }
+        }
+        std::cout << "PASS dB Auto Focus between detector frequencies / rendered audio agrees with response\n";
 
         {
             constexpr int sr = 44100;

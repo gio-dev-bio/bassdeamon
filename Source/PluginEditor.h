@@ -98,7 +98,6 @@ private:
     juce::Path visualUnmaskPath;
     std::array<double,2> unmaskPathLimits{};
     bool unmaskPathDirty = true;
-    float visualUnmaskGr = 0;
     bassdeamon::BeatScope visibleScope;
     juce::ComboBox scopeChannel;
     juce::TextButton phaseScopeButton{"PHASE A/B"};

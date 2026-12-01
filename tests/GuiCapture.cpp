@@ -297,8 +297,7 @@ int captureLoopGui(const juce::File& bassFile, const juce::File& kickFile, const
         clock+=3000.0*256/sampleRate;
         editor->refreshVisuals(clock);
         const auto& response=editor->visualUnmaskResponse;
-        const double centre=processor.focusHz.load();
-        const double cut=response.gainDb(centre,sampleRate);
+        const double cut=response.gainDb(response.centreHz,sampleRate);
         if(cut<strongest) {
             strongest=cut;
             snapshot=editor->face.createComponentSnapshot({20,124,1160,328},true,1.f);

@@ -193,6 +193,12 @@ inline bool isUnmaskUpperBand(double hz, double root) noexcept {
     return hz > (root > 0 ? root * 1.45 : 130.);
 }
 
+inline double unmaskPeakOffset(double previous, double centre, double next) noexcept {
+    if (std::min(previous, next) <= 0 || std::max(previous, next) > centre) return 0;
+    const double left = std::log(previous / centre), right = std::log(next / centre);
+    return left + right < -1e-6 ? .5 * (left - right) / (left + right) : 0.;
+}
+
 inline double unmaskUpperCutDb(double bass, double kick, double fullBass, double fullKick) noexcept {
     const double activity = unmaskActivity(std::min(bass, kick));
     if (activity == 0) return 0;
@@ -221,8 +227,13 @@ inline double allPassDegrees(double hz, double corner, double rate) noexcept {
 struct UnmaskResponse {
     std::array<Biquad, bandCount> distributed{};
     Biquad bell, upperBell;
-    double wet = 0, direct = 0, activity = 0, centreHz=0;
+    double wet = 0, direct = 0, activity = 0, centreHz = 0, upperCentreHz = 0;
     UnmaskStereoMode mode = UnmaskStereoMode::stereo;
+
+    void keepStrongest(const UnmaskResponse& candidate) noexcept {
+        if (candidate.activity > activity || (candidate.activity == activity && candidate.centreHz > 0))
+            *this = candidate;
+    }
 
     double gainDb(double frequency, double sampleRate) const noexcept {
         if (wet <= 1e-5) return 0;
@@ -536,7 +547,8 @@ public:
     }
 
     void process(float* const* bass, int channels, const float* const* kick, int kickChannels,
-                 int samples, const Settings& s, double bpm = 0, PhaseTap* phaseTap = nullptr) noexcept {
+                 int samples, const Settings& s, double bpm = 0, PhaseTap* phaseTap = nullptr,
+                 UnmaskResponse* unmaskPeak = nullptr) noexcept {
         if (channels < 1 || channels > 2) return;
         tube.configure(s.tube);
         const int rampSamples=std::max(1,static_cast<int>(sampleRate*.02));
@@ -803,7 +815,7 @@ public:
                 }
                 attackA = pole(attackMs, sampleRate); releaseA = pole(releaseMs, sampleRate);
                 if (s.unmaskTrack && !s.unmaskHold) {
-                    updateAutoFocus(s.kickReferenceHz, focusLow, focusHigh);
+                    updateAutoFocus(s.kickReferenceHz, focusLow, focusHigh, s.unmaskDirect);
                 } else {
                     focusCandidate = -1;
                     focusCandidateSamples = 0;
@@ -1040,13 +1052,13 @@ public:
                 if (controlCounter == 0)
                     rootActivity = unmaskFundamentalActivity(rootBassPower, rootKickPower, unmaskBassReference,
                                                               unmaskKickReference, earlyRootKickPower * .5, keySpan);
-                for (auto& harmonic : harmonicDetectors) {
-                    if (harmonic.frequency == 0) break;
+                for (size_t band = 0; band < upperBandCount; ++band) {
+                    auto& detector = upperDetectors[band];
                     std::array<double, 2> highBass{}, highKick{};
-                    for (int c = 0; c < channels; ++c) highBass[c] = harmonic.bass[c].tick(beforeUnmask[c]);
-                    for (int c = 0; c < 2; ++c) highKick[c] = harmonic.kick[c].tick(k[c]);
-                    harmonic.bassPower = follow(harmonic.bassPower, selectedPower(highBass), bandA);
-                    harmonic.kickPower = follow(harmonic.kickPower, power(highKick, 2), bandA);
+                    for (int c = 0; c < channels; ++c) highBass[c] = detector.bass[c].tick(beforeUnmask[c]);
+                    for (int c = 0; c < 2; ++c) highKick[c] = detector.kick[c].tick(k[c]);
+                    detector.bassPower = follow(detector.bassPower, selectedPower(highBass), bandA);
+                    detector.kickPower = follow(detector.kickPower, power(highKick, 2), bandA);
                 }
             }
             // Auto Focus and gain detection share the input of Unmask. The
@@ -1204,6 +1216,10 @@ public:
                 static_cast<double>(bass[0][n])*bass[0][n]/channels
                 + (channels == 2 ? static_cast<double>(bass[1][n])*bass[1][n]/channels : 0), energyA);
             meters.unmaskReductionDb = (s.unmaskDirect ? std::max(-directCutDb, upperCutDb) : maxCut) * unmaskMix;
+            // Capture the applied coefficients when they are updated. The
+            // cut may already be releasing by the end of the host block.
+            if (unmaskPeak && controlCounter == 0 && meters.unmaskReductionDb >= unmaskPeak->activity)
+                unmaskPeak->keepStrongest(unmaskResponse(s, channels));
         }
         if (runPeakDuck) {
             displayedDuckReduction=std::max((1.-duckPeakMix.value())*displayedDuckReduction,-db(displayedPeakDuckGain));
@@ -1227,19 +1243,20 @@ public:
         UnmaskResponse response;
         if (settings.auditionDry || settings.delta || (settings.tube.enabled && settings.tube.audition))
             return response;
-        response.centreHz=focusHz;
         response.mode = settings.unmaskStereoMode;
         const double projection = response.mode == UnmaskStereoMode::side
             ? (channels == 2 ? sideMix.value() : 0.) : midMix.value();
         response.wet = unmaskMix * globalRamp.value() * projection;
         response.direct = directMix < 1e-6 ? 0 : directMix > 1 - 1e-6 ? 1 : directMix;
         if (response.wet > 1e-5) {
+            response.centreHz = focusHz;
             response.activity = meters.unmaskReductionDb * globalRamp.value() * projection;
             if (response.direct < 1)
                 for (size_t band = 0; band < bandCount; ++band) response.distributed[band] = filters[band][0];
             if (response.direct > 0) {
                 response.bell = directFilters[0];
                 response.upperBell = upperFilters[0];
+                if (response.upperBell.b0 != 1. && upperCutDb >= .05) response.upperCentreHz = upperFrequency;
             }
         }
         return response;
@@ -1248,15 +1265,21 @@ private:
     void setUnmaskFundamental(double hz) noexcept {
         unmaskRootHz = hz;
         rootBassPower = rootKickPower = earlyRootKickPower = unmaskBassReference = unmaskKickReference = rootActivity = 0;
-        harmonicDetectors = {};
+        upperBandCount = 0;
         if (hz > 0) {
             for (auto* bank : {&fundamentalBass, &fundamentalKick})
                 for (auto& filter : *bank) filter.tune(hz, sampleRate);
-            for (size_t i = 0; i < harmonicDetectors.size() && (i + 2) * hz <= 250.; ++i) {
-                auto& harmonic = harmonicDetectors[i];
-                harmonic.frequency = (i + 2) * hz;
-                for (auto* bank : {&harmonic.bass, &harmonic.kick})
-                    for (auto& filter : *bank) filter.bandpass(harmonic.frequency, 7., sampleRate);
+            // Survey beyond each edge so a candidate must be a peak rather
+            // than the skirt of a nearby louder tone.
+            const double spacing = std::exp(upperBandStep);
+            for (double frequency = hz * 1.45 / (spacing * spacing);
+                 frequency < 250. * spacing * spacing * spacing && upperBandCount < upperDetectors.size();
+                 frequency *= spacing) {
+                auto& detector = upperDetectors[upperBandCount++];
+                detector = {};
+                detector.frequency = frequency;
+                for (auto* bank : {&detector.bass, &detector.kick})
+                    for (auto& filter : *bank) filter.bandpass(frequency, 9., sampleRate);
             }
         }
     }
@@ -1278,44 +1301,64 @@ private:
 
     double unmaskFocusedUpperCut(size_t band, double low, double high) const noexcept {
         double bass = focusBassE[band], kick = kickE[band], closest = .15;
-        for (const auto& harmonic : harmonicDetectors) {
-            if (harmonic.frequency == 0) break;
-            if (harmonic.frequency < low || harmonic.frequency > high) continue;
-            const double distance = std::abs(frequencies[band] / harmonic.frequency - 1);
+        for (size_t index = 0; index < upperBandCount; ++index) {
+            const auto& detector = upperDetectors[index];
+            if (detector.frequency < low || detector.frequency > high) continue;
+            const double distance = std::abs(focusHz / detector.frequency - 1);
             if (distance < closest) {
                 closest = distance;
-                bass = harmonic.bassPower;
-                kick = harmonic.kickPower;
+                bass = detector.bassPower;
+                kick = detector.kickPower;
             }
         }
         return unmaskUpperCutDb(bass, kick, unmaskBassReference, unmaskKickReference);
     }
 
     void updateUnmaskUpperCut(double kickWeight, bool hold, double low, double high, double depth) noexcept {
-        double strongest = 0, current = 0, frequency = 0;
+        double strongest = 0, current = 0, frequency = 0, currentFrequency = 0;
         if (kickWeight > 0 && depth > 0) {
-            for (const auto& harmonic : harmonicDetectors) {
-                const double hz = harmonic.frequency;
-                if (hz < low || hz > high || (hold && hz != upperFrequency)) continue;
-                const double cut = unmaskUpperCutDb(harmonic.bassPower, harmonic.kickPower,
-                                                    unmaskBassReference, unmaskKickReference);
-                if (hz == upperFrequency) current = cut;
+            const auto overlap = [&](size_t band) {
+                const auto& peak = upperDetectors[band];
+                return std::min(peak.bassPower, peak.kickPower);
+            };
+            for (size_t band = 2; band + 2 < upperBandCount; ++band) {
+                const double sharedPower = overlap(band);
+                const double previous = overlap(band - 1), next = overlap(band + 1);
+                if (sharedPower <= 3.16227766e-7 || sharedPower < std::max(previous, next)) continue;
+                const auto hasPeak = [&](double UpperDetector::* power) {
+                    const double local = std::max({upperDetectors[band - 1].*power,
+                                                   upperDetectors[band].*power, upperDetectors[band + 1].*power});
+                    return local > std::max(upperDetectors[band - 2].*power, upperDetectors[band + 2].*power);
+                };
+                if (!hasPeak(&UpperDetector::bassPower) || !hasPeak(&UpperDetector::kickPower)) continue;
+                const auto& detector = upperDetectors[band];
+                const double offset = unmaskPeakOffset(previous, sharedPower, next);
+                const double hz = detector.frequency * std::exp(upperBandStep * offset);
+                if (hz < std::max(low, unmaskRootHz * 1.45) || hz > high) continue;
+                const bool samePeak = std::abs(hz - upperFrequency) <= upperFrequency * .06;
+                if (hold && (!samePeak || upperFrequency < low || upperFrequency > high)) continue;
+                const double cut = unmaskUpperCutDb(detector.bassPower, detector.kickPower,
+                                                   unmaskBassReference, unmaskKickReference);
+                if (samePeak && cut > current) { current = cut; currentFrequency = hz; }
                 if (cut > strongest) { strongest = cut; frequency = hz; }
             }
         }
         if (current > 0 && strongest < current + .20) {
             strongest = current;
-            frequency = upperFrequency;
+            frequency = currentFrequency;
         }
         upperTargetDb = 0;
-        upperRetuning = frequency > 0 && frequency != upperFrequency && upperCutDb > .02;
+        const bool differentPeak = std::abs(frequency - upperFrequency) > upperFrequency * .06;
+        upperRetuning = frequency > 0 && differentPeak && upperCutDb > .02;
         if (frequency == 0 || upperRetuning) return;
-        if (frequency != upperFrequency) {
+        if (differentPeak) {
             upperFrequency = frequency;
             upperFilters = {};
+        } else if (!hold) {
+            upperFrequency = follow(upperFrequency, frequency, filterParameterA);
         }
         // The upper-band ceiling includes the skirt of the main bell.
-        const double angle = 2 * pi * frequency / sampleRate;
+        const double angle = 2 * pi * upperFrequency / sampleRate;
         const double mainCut = -db(std::abs(directFilters[0].transfer({std::cos(angle), -std::sin(angle)})));
         upperTargetDb = std::max(0., std::min(strongest, depth * .5) * kickWeight - mainCut);
     }
@@ -1326,7 +1369,7 @@ private:
         glueReferenceReady = false;
     }
 
-    void updateAutoFocus(double root, double low, double high) noexcept {
+    void updateAutoFocus(double root, double low, double high, bool refine) noexcept {
         if (std::abs(root - focusReferenceSeen) > .5) {
             focusReferenceSeen = root;
             focusAcquisitions = 0;
@@ -1335,7 +1378,7 @@ private:
         }
         size_t best = 0, current = 0;
         double score = 0, distanceToCurrent = 1e9;
-        std::array<double, bandCount> scores{};
+        std::array<double, bandCount> scores{}, overlaps{};
         // At around 24 dB below the recent kick peak, its tail must not
         // retune the filter as Duck releases and the bass gets louder again.
         const bool kickBody = kickFast > .004 * kickHeld * kickHeld;
@@ -1348,17 +1391,20 @@ private:
         }
         for (size_t band = 0; band < frequencies.size(); ++band) {
             const double hz = frequencies[band];
-            if (!kickBody || hz < low || hz > high) continue;
+            const bool inRange = hz >= low && hz <= high;
+            if (!kickBody || (!inRange && !refine)) continue;
             // The bass peak must also be present in the kick. A learned root
             // favours its neighbourhood but cannot veto a stronger overlap.
             const double bass = focusBassE[band];
             const double kick = kickE[band];
             double value = std::sqrt(bass * std::min(bass, kick));
+            overlaps[band] = value;
             if (root >= 30 && root <= 130) {
                 const double distance = std::log2(hz / root) / .48;
                 value *= .16 + .84 * std::exp(-.5 * distance * distance);
             }
             scores[band] = value;
+            if (!inRange) continue;
             if (value > score) { score = value; best = band; }
             const double distance = std::abs(std::log(hz / trackedFocusHz));
             if (distance < distanceToCurrent) { distanceToCurrent = distance; current = band; }
@@ -1370,20 +1416,33 @@ private:
             if (focusCandidateSamples == 0) focusCandidate = -1;
             return;
         }
+        const auto bandFrequency = [&](size_t band) {
+            const double hz = frequencies[band];
+            if (!refine || band == 0 || band + 1 == frequencies.size()) return hz;
+            // The learned reference ranks bands. Use the measured overlap
+            // itself for the frequency estimate so that bias cannot detune it.
+            // Fit the peak between the log-spaced detectors so the narrow bell
+            // can centre on the overlap even when it falls between two bands.
+            const double step = .5 * std::log(frequencies[band + 1] / frequencies[band - 1]);
+            const double offset = unmaskPeakOffset(overlaps[band - 1], overlaps[band], overlaps[band + 1]);
+            return std::clamp(hz * std::exp(offset * step), low, high);
+        };
         const bool first = focusAcquisitions == 0;
         const double margin = scores[current] * (first ? 1.08 : 1.30);
         if (best == current || score <= margin) {
+            if (refine && best == current) trackedFocusHz = bandFrequency(best);
             focusCandidate = -1;
             focusCandidateSamples = 0;
             return;
         }
-        if (focusCandidate < 0 || scores[size_t(focusCandidate)] < std::max(margin, score * .82)) {
+        if (focusCandidate < 0 || frequencies[size_t(focusCandidate)] < low || frequencies[size_t(focusCandidate)] > high
+            || scores[size_t(focusCandidate)] < std::max(margin, score * .82)) {
             focusCandidate = int(best);
             focusCandidateSamples = 0;
         }
         focusCandidateSamples += 32;
         if (focusCandidateSamples >= sampleRate * (first ? .045 : .065)) {
-            trackedFocusHz = frequencies[size_t(focusCandidate)];
+            trackedFocusHz = bandFrequency(size_t(focusCandidate));
             ++focusAcquisitions;
             focusCandidate = -1;
             focusCandidateSamples = 0;
@@ -1396,11 +1455,13 @@ private:
     static constexpr auto frequencies = bandFrequencies;
     std::array<std::array<Biquad, 2>, bandCount> detectorsBass{}, detectorsKick{}, focusBassFilters{}, filters{};
     std::array<UnmaskFundamentalBand, 2> fundamentalBass{}, fundamentalKick{};
-    struct HarmonicDetector {
+    struct UpperDetector {
         std::array<Biquad, 2> bass{}, kick{};
         double frequency = 0, bassPower = 0, kickPower = 0;
     };
-    std::array<HarmonicDetector, 7> harmonicDetectors{};
+    static constexpr double upperBandStep = .06931471805599453; // One tenth of an octave.
+    std::array<UpperDetector, 32> upperDetectors{};
+    size_t upperBandCount = 0;
     std::array<Biquad, 2> upperFilters{};
     double upperFrequency = 0, upperTargetDb = 0, upperCutDb = 0, upperFocusLimitDb = 0;
     bool upperRetuning = false;

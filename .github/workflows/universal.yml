@@ -1,7 +1,7 @@
 name: BassDeamon macOS Universal
 on:
   push:
-    branches: ['build/bassdeamon-1.0.19-universal']
+    branches: ['build/bassdeamon-1.0.20-universal']
   workflow_dispatch:
 permissions:
   contents: read

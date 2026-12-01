@@ -3,6 +3,7 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <vector>
 using namespace bassdeamon;
 void require(bool v,const char* m){if(!v)throw std::runtime_error(m);}
 float near(const RelationAnalyzer::Spectrum& a,double hz,double sr){float result=0;for(size_t b=1;b<a.size();++b)if(std::abs(double(b)*sr/RelationAnalyzer::fftSize-hz)<8)result=std::max(result,a[b]);return result;}
@@ -80,6 +81,50 @@ int main(){try{
         render(75,.4,100);
         require(engine.unmaskResponse(s,1).gainDb(75,sampleRate)==0,
                 "Bypassed DSP still plots UNMASK");
+    }
+    // A cut must survive both a long host buffer and a quieter snapshot
+    // at a different focus before the editor next updates the display.
+    {
+        constexpr double rate = 44100, frequency = 75;
+        constexpr int length = 22050;
+        Settings settings;
+        settings.glue = settings.phase = settings.unmaskTrack = false;
+        settings.unmaskDirect = true;
+        settings.unmaskFrequency = frequency;
+        settings.unmaskAttenuationDb = 24;
+        settings.unmaskAttackMs = 0;
+        settings.unmaskReleaseMs = 30;
+        const auto capture = [&](int blockSize) {
+            Engine engine;
+            engine.prepare(rate);
+            std::vector<float> bass(length), kick(length);
+            for (int n = 0; n < length; ++n) {
+                const float tone = float(.4 * std::sin(2 * pi * frequency * n / rate));
+                bass[n] = tone;
+                if (n < rate * .08) kick[n] = tone;
+            }
+            UnmaskResponse peak;
+            for (int offset = 0; offset < length; offset += blockSize) {
+                float* output[]{bass.data() + offset};
+                const float* sidechain[]{kick.data() + offset};
+                engine.process(output, 1, sidechain, 1, std::min(blockSize, length - offset),
+                               settings, 120, nullptr, &peak);
+            }
+            require(engine.unmaskResponse(settings, 1).gainDb(frequency, rate) > -.05,
+                    "Peak fixture still has an end-of-buffer cut");
+            return peak;
+        };
+        auto peak = capture(length);
+        const auto partitioned = capture(127);
+        require(peak.gainDb(frequency, rate) < -23.9, "Display missed the cut during a large host block");
+        require(std::abs(peak.gainDb(frequency, rate) - partitioned.gainDb(frequency, rate)) < 1e-8,
+                "Displayed peak depends on host block size");
+        UnmaskResponse weaker;
+        weaker.centreHz = 53;
+        weaker.activity = 1;
+        peak.keepStrongest(weaker);
+        require(std::abs(peak.centreHz - frequency) < .01 && peak.gainDb(frequency, rate) < -23.9,
+                "A focus change replaced a stronger display snapshot");
     }
     // Knob says 12 dB, final trim restores all 12 dB: POST must still flag.
     {

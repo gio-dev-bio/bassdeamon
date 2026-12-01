@@ -335,13 +335,15 @@ void BassDeamonProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         const bool phaseScope=phaseScopeEnabled.load(std::memory_order_relaxed) && settings.active && settings.phase && sideChannels>0;
         const bool normalOutput = !settings.auditionDry && !(settings.unmask && settings.delta)
             && !(settings.tube.enabled && settings.tube.audition);
+        bassdeamon::UnmaskResponse unmaskPeak;
         for(int offset=0;offset<bass.getNumSamples();offset+=chunkSize){
             const int count=std::min(chunkSize,bass.getNumSamples()-offset);
             float* output[2]{};const float* reference[2]{};
             for(int c=0;c<channels;++c){output[c]=bass.getWritePointer(c)+offset;std::copy_n(output[c],count,before[size_t(c)].begin());}
             for(int c=0;c<sideChannels;++c)reference[c]=kick[c]+offset;
             const bool wetAtStart = normalOutput && engine.hasWetOutput();
-            engine.process(output,channels,sideChannels>0?reference:nullptr,sideChannels,count,settings,bpm,phaseScope?phaseTap.data():nullptr);
+            engine.process(output,channels,sideChannels>0?reference:nullptr,sideChannels,count,settings,bpm,
+                           phaseScope?phaseTap.data():nullptr,normalOutput?&unmaskPeak:nullptr);
             peakDuckReduction=std::max(peakDuckReduction,float(engine.getMeters().duckPeakReductionDb));
             const bool wetOutput = wetAtStart && engine.hasWetOutput();
             for(int n=0;n<count;++n){bassdeamon::AnalysisFrame frame;
@@ -356,6 +358,7 @@ void BassDeamonProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                 analysisQueue.push(frame);
             }
         }
+        if (unmaskPeak.centreHz > 0) pushUnmaskResponse(unmaskPeak);
     }
     // Meter the actual Duck gain independently of the scope/FFT taps.
     // Preserve attacks that finish between editor refreshes.
@@ -381,7 +384,6 @@ void BassDeamonProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     }
     learnProgress.store(float(engine.learnProgress()));
     wasLearning = engine.learning(); publishMeters();
-    if (collectVisuals) pushUnmaskResponse(engine.unmaskResponse(settings, bass.getNumChannels()));
     if (hostBypassed.load(std::memory_order_relaxed)) hostBypassed.store(false,std::memory_order_release);
 }
 void BassDeamonProcessor::processBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer& midi) {
@@ -421,8 +423,7 @@ bassdeamon::UnmaskResponse BassDeamonProcessor::consumeUnmaskResponse() noexcept
     auto read = responseFifo.read(responseFifo.getNumReady());
     bassdeamon::UnmaskResponse strongest;
     read.forEach([&](int index) {
-        const auto& candidate = responseFrames[size_t(index)];
-        if (candidate.activity >= strongest.activity || (candidate.centreHz>0 && std::abs(candidate.centreHz-strongest.centreHz)>candidate.centreHz*.05)) strongest = candidate;
+        strongest.keepStrongest(responseFrames[size_t(index)]);
     });
     return strongest;
 }

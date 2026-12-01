@@ -201,7 +201,8 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     learn.setBounds(438,688,150,28);face.addAndMakeVisible(learn);learn.onClick=[this]{processor.requestLearn();};
     learn.setTooltip("Analyse four seconds. A reliable result enables PHASE and replaces manual rotation with the learned delay and polarity.");
     depthKnob=&addKnob("unmask.amount","DEPTH","",true,{},"Maximum spectral unmasking amount. The kick is never summed into the bass.");
-    attenuationKnob=&addKnob("unmask.attenuation","ATTENUATION"," dB",false,{830,448,170,184},"Maximum dynamic attenuation at the focus, 0-24 dB. Actual reduction follows shared signal activity. Before Auto Gain: turn Auto Gain off to measure the requested cut.");
+    attenuationKnob=&addKnob("unmask.attenuation","ATTENUATION"," dB",false,{830,448,170,184},
+                            "Maximum dynamic cut before Auto Gain. Auto Focus follows overlap after Duck, with a 6 dB ceiling for unverified low bands and up to 4 dB for shared upper peaks.");
     attenuationKnob->slider.textFromValueFunction=[](double value){return (value>0?juce::String("-"):juce::String{})+juce::String(value,1)+" dB";};
     attenuationKnob->slider.valueFromTextFunction=[](const juce::String& text){return std::abs(text.getDoubleValue());};attenuationKnob->slider.updateText();
     frequencyKnob=&addKnob("unmask.frequency","MANUAL FOCUS"," Hz",false,{},"Manual focus frequency, available when AUTO FOCUS is off.");
@@ -250,7 +251,7 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     face.addAndMakeVisible(spectrumPre);
     face.addAndMakeVisible(spectrumPost);
     spectrumPre.setTooltip("Show the input spectrum of bass and sidechain kick.");
-    spectrumPost.setTooltip("Show the processed bass, sidechain kick and remaining overlaps.");
+    spectrumPost.setTooltip("Show processed bass, sidechain kick and remaining overlaps. The UNMASK curve shows the strongest cut captured during the refresh interval, before Auto Gain. Read it on the right-hand dB scale.");
     const auto selectSpectrum=[this](int mode){
         // Local display state only. No host gesture, APVTS/audio parameter or
         // DSP state change, and no synchronous FFT when switching pictures.
@@ -1106,7 +1107,7 @@ void BassDeamonEditor::paintSpectrum(juce::Graphics& g) {
     legend(post?"BASS POST":"BASS PRE",88,bassBlue);
     legend("KICK",340,juce::Colour(skin.isRaw()?0xffffae12:0xffd59666));
     legend("KICK EQ",600,eqTrace,true);
-    if (post) legend("UNMASK",860,unmaskTrace);
+    if (post) legend("UNMASK CUT",860,unmaskTrace);
     console::text(g,"RATE",{408,136,48,26},13,console::muted);
     console::text(g,"FROM",{799,136,48,26},13,console::muted);
     console::text(g,"TO",{995,136,25,26},13,console::muted);
@@ -1116,13 +1117,22 @@ void BassDeamonEditor::paintSpectrum(juce::Graphics& g) {
         : !spectrumDisplay.residualReady ? "WAITING FOR PROCESSED AUDIO"
         : clashes > 0 ? juce::String(clashes) + (clashes==1?" RESIDUAL BAND":" RESIDUAL BANDS") + " / 30-250 Hz"
         : "NO SIGNIFICANT RESIDUAL";
-    const auto mode = visualUnmaskResponse.mode;
-    const juce::String component = mode == bassdeamon::UnmaskStereoMode::mid ? " MID"
-        : mode == bassdeamon::UnmaskStereoMode::side ? " SIDE" : "";
     const juce::String comparison = processor.compareDry.load() ? "  /  DRY AUDITION" : "";
     console::text(g,status+comparison,{72,433,430,14},13,console::muted);
-    if (post) console::text(g,"UNMASK"+component+" PEAK  "+juce::String(visualUnmaskGr,1)+" dB",
-                            {838,433,304,14},13,unmaskTrace,juce::Justification::centredRight);
+    const auto& response = visualUnmaskResponse;
+    if (post && response.centreHz > 0) {
+        const auto describeCut = [&](double hz) {
+            const double level = response.gainDb(hz, displaySampleRate);
+            return juce::String(hz, 1) + " Hz  /  " + juce::String(level < -.05 ? level : 0., 1) + " dB";
+        };
+        juce::String readout = "UNMASK";
+        if (response.mode == bassdeamon::UnmaskStereoMode::mid) readout += " MID";
+        if (response.mode == bassdeamon::UnmaskStereoMode::side) readout += " SIDE";
+        readout += "  " + describeCut(response.centreHz);
+        if (response.upperCentreHz > 0 && response.gainDb(response.upperCentreHz, displaySampleRate) < -.05)
+            readout += "     |     " + describeCut(response.upperCentreHz);
+        console::text(g,readout,{514,433,628,14},13,unmaskTrace,juce::Justification::centredRight);
+    }
 }
 
 int BassDeamonEditor::paintSpectrumPlot(juce::Graphics& g,juce::Rectangle<float> plot,bool post) {
@@ -1262,7 +1272,6 @@ int BassDeamonEditor::paintSpectrumPlot(juce::Graphics& g,juce::Rectangle<float>
                     },&deepest);
                 }
                 if (deepest>-.05) visualUnmaskPath.clear();
-                visualUnmaskGr=deepest<-.05 ? float(deepest) : 0;
             }
             if (!visualUnmaskPath.isEmpty()) {
                 auto shade=visualUnmaskPath;
@@ -1275,6 +1284,16 @@ int BassDeamonEditor::paintSpectrumPlot(juce::Graphics& g,juce::Rectangle<float>
                 g.strokePath(visualUnmaskPath,juce::PathStrokeType(4.4f));
                 g.setColour(unmaskTrace);
                 g.strokePath(visualUnmaskPath,juce::PathStrokeType(2.2f));
+                for (double hz : {visualUnmaskResponse.centreHz, visualUnmaskResponse.upperCentreHz}) {
+                    if (hz <= 0 || hz < minimum || hz > maximum) continue;
+                    const double level = visualUnmaskResponse.gainDb(hz, displaySampleRate);
+                    if (level >= -.05) continue;
+                    const float x = fx(hz), y = gainY(level);
+                    g.setColour(unmaskTrace.withAlpha(.42f));
+                    g.drawVerticalLine(juce::roundToInt(x), y, plot.getBottom());
+                    g.setColour(unmaskTrace);
+                    g.fillEllipse(x - 3, y - 3, 6, 6);
+                }
             }
         }
         if (showEq) {
@@ -1645,9 +1664,7 @@ void BassDeamonEditor::refreshVisuals(double clockMilliseconds) {
     const bool wasReady=spectrumDisplay.ready;
     const auto response=processor.consumeUnmaskResponse();
     if (!bypassed && !bypassChanged && !spectrumHold.getToggleState()) {
-        if (response.activity>=pendingUnmaskResponse.activity ||
-            (response.centreHz>0 && std::abs(response.centreHz-pendingUnmaskResponse.centreHz)>response.centreHz*.05))
-            pendingUnmaskResponse=response;
+        pendingUnmaskResponse.keepStrongest(response);
         spectrumDisplay.pushAtRate(receivedFrame,received?1:0,clockMilliseconds*.001,currentRate);
     }
     const bool newFrame=revision!=spectrumDisplay.revision || (wasReady&&!spectrumDisplay.ready);

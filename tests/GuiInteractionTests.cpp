@@ -699,8 +699,8 @@ int interactionTests(){
         }
     }
     const auto& tracked=editor->visualUnmaskResponse;
-    ensure(std::abs(firstCentre-60)<4&&std::abs(tracked.centreHz-118)<4,
-           "UNMASK curve stayed at the learned kick root after the bass collision changed");
+    ensure(std::abs(firstCentre-60)<4&&std::abs(tracked.centreHz-120)<2,
+           "UNMASK curve missed the residual harmonic after the bass collision changed");
     const double harmonicCut = -tracked.gainDb(120,48000);
     ensure(harmonicCut>.4&&harmonicCut<1.35&&tracked.gainDb(60,48000)>-.1,
            "UNMASK graph missed the light cut on the residual harmonic");
@@ -708,6 +708,28 @@ int interactionTests(){
            "POST omitted the measured residual after the light harmonic cut");
     std::cout<<"PASS moving Auto Focus curve with light harmonic cut; POST residuals "<<stableResidual
              <<'/'<<stableFrames<<" frames, centers "<<firstCentre<<" -> "<<tracked.centreHz<<" Hz\n";
+
+    set("duck.peak",1);
+    set("duck.peakCeiling",-3);
+    set("unmask.kickReferenceHz",55);
+    for (int b = 0; b < 560; ++b) {
+        for (int n = 0; n < 256; ++n) {
+            const double t = (b*256+n)/48000.;
+            const double root = std::sin(2*bassdeamon::pi*55*t);
+            const double residual = std::sin(2*bassdeamon::pi*116*t);
+            buffer.setSample(0,n,float(.30*root + .32*residual));
+            buffer.setSample(1,n,float(.22*root + .24*residual));
+        }
+        host.time = (1260+b)*256/48000.;
+        p.processBlock(buffer,midi);
+        if (b%6 == 0) visualTick();
+    }
+    const auto& dualBell = editor->visualUnmaskResponse;
+    ensure(std::abs(dualBell.centreHz-55)<.15 && std::abs(dualBell.upperCentreHz-116)<1.5
+           && dualBell.gainDb(116,48000)<-1,
+           "POST curve did not show both applied Unmask filters after Peak Duck");
+    std::cout<<"PASS POST shows the learned root and off-harmonic residual at "
+             <<dualBell.centreHz<<" and "<<dualBell.upperCentreHz<<" Hz after Peak Duck\n";
     p.setStateInformation(audioState.getData(),int(audioState.getSize()));visualTick();
     for(int b=0;b<200;++b){host.time=b*256/48000.;for(int n=0;n<256;++n){buffer.setSample(0,n,float(.6*std::sin(2*bassdeamon::pi*75*(b*256+n)/48000.)));buffer.setSample(1,n,0);}
         p.processBlock(buffer,midi);if(b>100)output+=buffer.getRMSLevel(0,0,256);visualTick();}

@@ -2,15 +2,15 @@
   "reference": "BassDeamon-1.0.8-GUI-Raw.png",
   "reference_library_file_id": "libfile_6aa129ad3fdc8191b97ce0ddaa4e80f9",
   "reference_sha256": "b6b329efc5deeb8a76fa57134dac7c2344da88e9d49db114f3c5edd87bec4da9",
-  "review": "1.0.8 RAW layout reference. Compared RAW Main and Advanced with the previous editor. Reviewed the 24 dB Duck meter and the kick, bass PRE and bass POST overlay with Compare PRE inside Phase Check. Compared the Phase Anchor toolbar and Duck meter with the reviewed Raw layout after testing a quarter-note loop, steady Duck settings and both Duck bands. Peak Duck adds a mode toggle and uses the existing Duck knob position for Ceiling. Peak Duck displays independent Attack and Release beside Ceiling, reviewed in the Raw editor with the classic Main and Advanced pages. Reviewed the Phase Check toolbar for click-to-scan Phase Anchor and confirmed the Raw Main and Advanced pages.",
+  "review": "1.0.8 RAW layout reference. Compared RAW Main and Advanced with the previous editor. Reviewed the 24 dB Duck meter and the kick, bass PRE and bass POST overlay with Compare PRE inside Phase Check. Compared the Phase Anchor toolbar and Duck meter with the reviewed Raw layout after testing a quarter-note loop, steady Duck settings and both Duck bands. Peak Duck adds a mode toggle and uses the existing Duck knob position for Ceiling. Peak Duck displays independent Attack and Release beside Ceiling, reviewed in the Raw editor with the classic Main and Advanced pages. Reviewed the Phase Check toolbar for click-to-scan Phase Anchor and confirmed the Raw Main and Advanced pages. Reviewed the Raw Main and Advanced panels against the previous build. The Analyzer POST curve shows the applied Unmask centres and cuts.",
   "sha256": {
     "Source/ConsoleSkin.h": "322a9b2be7a365950ff7227fcc56ea2863d9a3dd7b0a176c20456111e8043020",
-    "Source/PluginEditor.cpp": "cbb8058c622aefa3a2eecb8c4efed525519a40170789f06677e3beb43c5dcd5b",
-    "Source/PluginEditor.h": "6cd134aa507ad18ec4cf8adbd6ecc0315e44e38fecaf09015beb99c3ed18626c",
+    "Source/PluginEditor.cpp": "93fc2b64bbadcc491d44e9d556b47c3194fb33ecd4f32b3f211dd3f689ff4275",
+    "Source/PluginEditor.h": "6f6da31fdc331e0944874e3ec7270a3d3c9d92a582c60542734c1c2cd7798760",
     "Source/SpectrumDisplay.h": "0a97be0482d9764d90a56bb96c5e2b90b0d618dc1c23c6115e159254a51fdb22",
     "Assets/RawSteel.png": "edcfca1f15630e0c6d89c32cb925ad28bb17dcb1fcd0c8921223a0023342999c",
     "Assets/RawKnob.png": "440d692401b710409159b27f0d818654682a7206eef88a6f5b94cecafdaad33a",
     "Assets/BassDeamonWordmark.png": "1b3748bbbdd2aaca7965da37e8635cf6eb659cab9b65d4d35f68bbea9f72effa",
-    "tests/GuiCapture.cpp": "3b61a53cde99afab0452bb14facc0ee8fff1e8d77cbf0bd0b333d19e870ef71d"
+    "tests/GuiCapture.cpp": "ad8f94ae67cf4c2dc46a7636d05efb7b86d89851925ecdca3f191bba5c07a58e"
   }
 }
