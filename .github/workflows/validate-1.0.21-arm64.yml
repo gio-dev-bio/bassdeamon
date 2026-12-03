@@ -1,0 +1,49 @@
+name: Validate BassDeamon 1.0.21 on Apple Silicon
+on:
+  push:
+    branches: ['verify/bassdeamon-1.0.21-arm64']
+permissions:
+  actions: read
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  install-and-validate-arm64:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: BassDeamon-macOS-Universal-PKG
+          run-id: 47178920816
+          github-token: ${{ github.token }}
+      - name: Verify clean install and replacement in the VST3 directory
+        run: |
+          packages=(BassDeamon-*-macOS-Universal.pkg)
+          test "${#packages[@]}" -eq 1
+          test "$(uname -m)" = arm64
+          test "$(shasum -a 256 "${packages[0]}" | cut -d ' ' -f1)" = 92fe52b90ebc2e2ec10a7354bd6f2f70c02061809979873e05f34cb41311e587
+          installed=/Library/Audio/Plug-Ins/VST3/BassDeamon.vst3
+          test ! -e "$installed" && test ! -L "$installed"
+          sudo installer -pkg "${packages[0]}" -target /
+          test -x "$installed/Contents/MacOS/BassDeamon"
+          pkgutil --pkg-info audio.guybiorg.bassdeamon.vst3
+          codesign --verify --strict "$installed"
+          sudo touch "$installed/Contents/old-version-test"
+          sudo installer -pkg "${packages[0]}" -target /
+          test ! -e "$installed/Contents/old-version-test"
+          codesign --verify --strict "$installed"
+          attributes="$(xattr -r "$installed")"
+          [[ "$attributes" != *com.apple.quarantine* ]]
+          digest="$(shasum -a 256 "$installed/Contents/MacOS/BassDeamon" | cut -d ' ' -f1)"
+          test "$digest" = "$(cat VST3-SHA256.txt)"
+      - name: Load the installed VST3 in a native external host
+        run: |
+          curl --fail --location --retry 3 --retry-all-errors --connect-timeout 15 --max-time 90 \
+            https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_macOS.zip -o pluginval.zip
+          test "$(shasum -a 256 pluginval.zip | cut -d ' ' -f1)" = 3c4c533bda0c5059eea3ddaea752d757ee2025041f0f47e6bcb0e87f6082b29f
+          ditto -x -k pluginval.zip validator
+          arch -arm64 validator/pluginval.app/Contents/MacOS/pluginval \
+            --strictness-level 8 --timeout-ms 60000 --validate /Library/Audio/Plug-Ins/VST3/BassDeamon.vst3 | tee pluginval-results.txt
+
