@@ -256,7 +256,8 @@ int interactionTests(){
         ensure(before==processor->parameters.copyState().toXmlString(),
                "Measuring and comparing phase changed audio parameters");
         set("phase.delay",0);set("phase.invert",0);set("phase.rotate",0);
-        set("phase.angle",-50);set("phase.on",1);
+        gui->rotationKnob->slider.setValue(-50,juce::sendNotificationSync);
+        set("phase.on",1);
         play();
         const auto& post=gui->visibleScope.phaseCheck;
         const auto& pre=gui->visibleScope.phaseCheckPre;
