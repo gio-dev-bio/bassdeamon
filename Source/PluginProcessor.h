@@ -58,8 +58,6 @@ public:
     std::atomic<bool> phaseScopeEnabled{false};
     uint32_t phaseCheckRevision() const noexcept { return phaseRevision.load(std::memory_order_relaxed); }
     void invalidatePhaseCheck() noexcept { phaseRevision.fetch_add(1,std::memory_order_relaxed); }
-    bool canApplyPhaseAnchor() const noexcept;
-    bool applyPhaseAnchor(double offsetDegrees, double referenceHz, uint32_t revision);
     float consumeDuckMeterPeak() noexcept { return duckMeterPeak.exchange(0,std::memory_order_relaxed); }
     int selectedAB() const noexcept { return abSlot; }
     void requestKickEqLearn() noexcept { kickEqProgress.store(0); kickEqStatus.store(5); kickEqLearnRequested.store(true); }

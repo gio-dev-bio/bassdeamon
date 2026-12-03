@@ -45,54 +45,47 @@ int main(){try{
     check(stereo.monoCheck.correlationValid && stereo.monoCheck.correlation==-1 &&
           stereo.monoCheck.foldLossDb<=-79.99,"bass mono check included the kick or missed cancellation");
     {
-        enum class Profile { stable, opposite, sparse, single, drifting, otherNote, silent, audition, noise, automation };
+        enum class Profile { steady, opposite, sparse, single, silent, audition };
         const auto measurePhase=[](double rate,double reference,Profile profile) {
             BeatScope scope;
             scope.prepare(rate);
             scope.setPhaseFrequency(reference);
             scope.setPhaseCheckEnabled(true);
-            std::mt19937 random(78096);
             const bool sparse=profile==Profile::sparse;
             for (size_t n=0;n<=size_t((sparse?4.:2.)*rate);++n) {
                 const double time=double(n)/rate;
                 const double hit=sparse?std::fmod(time+.87,1.):std::fmod(time,.5);
-                const double offset=profile==Profile::opposite?180:profile==Profile::drifting?120*int(time*2):50;
-                const double frequency=reference+(profile==Profile::otherNote?20:0);
+                const double offset=profile==Profile::opposite?180:50;
                 const float kick=(sparse && hit>.10) || (profile==Profile::single && time>.5)
                     ?0.f:float(.44*std::exp(-hit*(profile==Profile::single?12:22))*std::sin(2*pi*reference*hit));
-                float bass=float(.25*std::sin(2*pi*frequency*hit+offset*pi/180));
+                float bass=float(.25*std::sin(2*pi*reference*hit+offset*pi/180));
                 if (profile==Profile::silent) bass=0;
-                if (profile==Profile::noise) bass=.2f*float(double(random())/4294967295.*2-1);
                 AnalysisFrame frame;
                 // Simulate a coarse host PPQ clock while walking real audio.
                 frame.beat=sparse?std::floor(time*64)/32:time*2;
                 frame.kick={kick,kick};
                 frame.post={bass,bass};
                 frame.wetOutput=profile!=Profile::audition;
-                frame.phaseRevision=profile==Profile::automation?uint32_t(time*4):42;
+                frame.phaseRevision=42;
                 scope.tick(frame,120,false);
             }
             return scope.phaseCheck;
         };
         for (const double rate : {44100.,48000.,96000.}) for (const double reference : {44.,55.,80.}) {
-            const auto stable=measurePhase(rate,reference,Profile::stable);
-            check(stable.valid && stable.stable && stable.revision==42 &&
-                  std::abs(stable.anchorDegrees-50)<4,"Phase Check missed a stable signed offset");
+            const auto steady=measurePhase(rate,reference,Profile::steady);
+            check(steady.valid && steady.revision==42 && std::abs(steady.degrees-50)<4,
+                  "Phase Check missed a signed offset");
             const auto opposite=measurePhase(rate,reference,Profile::opposite);
-            check(opposite.stable && std::abs(std::abs(opposite.anchorDegrees)-180)<4,
-                  "Phase Anchor lost polarity cancellation at the signed angle boundary");
+            check(opposite.valid && std::abs(std::abs(opposite.degrees)-180)<4,
+                  "Phase Check lost the signed angle near the polarity boundary");
             const auto sparse=measurePhase(rate,reference,Profile::sparse);
-            check(sparse.stable && std::abs(sparse.anchorDegrees-50)<6,
-                  "Phase Anchor discarded valid hits during empty beats or quantized PPQ");
-            const auto single=measurePhase(rate,reference,Profile::single);
-            check(single.valid && !single.stable,"Phase Anchor counted the tail of a single hit as a new kick");
-            for (const auto profile : {Profile::drifting,Profile::otherNote,Profile::silent,
-                                      Profile::audition,Profile::noise,Profile::automation}) {
-                const auto rejected=measurePhase(rate,reference,profile);
-                check(!rejected.stable,"Phase Anchor accepted incompatible or unstable audio");
-            }
+            check(sparse.valid && std::abs(sparse.degrees-50)<6,
+                  "Phase Check discarded hits during empty beats or coarse PPQ");
+            check(measurePhase(rate,reference,Profile::single).valid,"Phase Check rejected a single valid hit");
+            for (const auto profile : {Profile::silent, Profile::audition})
+                check(!measurePhase(rate,reference,profile).valid,"Phase Check measured a muted signal or dry audition");
         }
-        std::cout<<"PASS Phase Check separate mono signals and stable-reference rejection across rates\n";
+        std::cout<<"PASS Phase Check separate mono signals and signed offsets across rates\n";
     }
     StereoPhaseAnalysis phaseCheck;
     phaseCheck.prepare(48000);

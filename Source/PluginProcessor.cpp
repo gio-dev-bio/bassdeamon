@@ -874,50 +874,6 @@ void BassDeamonProcessor::applyBalanceTrim(float db) {
     parameters.copyState();undoManager.beginNewTransaction();
 }
 
-bool BassDeamonProcessor::canApplyPhaseAnchor() const noexcept {
-    const auto settings=readSettings();
-    return !displayBypassed() && getSampleRate()>0 &&
-           !settings.auditionDry && !(settings.unmask && settings.delta) && !(settings.tube.enabled && settings.tube.audition) &&
-           autoAudition.load()==0 && !balancePreviewActive.load() && raw[43]->load()<.5f &&
-           phaseLearnRequest.load()==0 && phaseLearnResult.load()==0 && learnStatus.load()!=1;
-}
-
-bool BassDeamonProcessor::applyPhaseAnchor(double offsetDegrees,double referenceHz,uint32_t revision) {
-    if (!canApplyPhaseAnchor() || revision!=phaseCheckRevision() || !std::isfinite(offsetDegrees) ||
-        std::abs(offsetDegrees)<.5 || std::abs(offsetDegrees)>180 || !std::isfinite(referenceHz) ||
-        std::abs(referenceHz-phaseReferenceHz.load())>.05) return false;
-
-    const auto settings=readSettings();
-    const double rate=getSampleRate();
-    double current=settings.phase
-        ? bassdeamon::phaseDegreesAtReference(settings.phaseAngle,settings.phaseReference,referenceHz,rate)
-        : 0;
-    if (settings.phase && settings.rotate && settings.phaseAngle==0)
-        current=bassdeamon::allPassDegrees(referenceHz,settings.rotationHz,rate);
-    const double desired=std::remainder(current-offsetDegrees,360.);
-    const double angle=bassdeamon::phaseDegreesAtReference(desired,referenceHz,settings.phaseReference,rate);
-    refreshHistory();
-    undoManager.beginNewTransaction("Phase Anchor");
-    const auto set=[&](const char* id,float value) {
-        auto* parameter=parameters.getParameter(id);
-        parameter->beginChangeGesture();
-        parameter->setValueNotifyingHost(parameter->convertTo0to1(value));
-        parameter->endChangeGesture();
-    };
-    // The measurement used the current output. Avoid reviving stored delay
-    // or polarity settings when enabling a previously bypassed Phase stage.
-    if (!settings.phase) {
-        if (settings.delayMs!=0) set("phase.delay",0);
-        if (settings.invert) set("phase.invert",0);
-    }
-    set("phase.angle",float(angle));
-    if (settings.rotate) set("phase.rotate",0);
-    if (!settings.phase) set("phase.on",1);
-    refreshHistory();
-    undoManager.beginNewTransaction();
-    return true;
-}
-
 void BassDeamonProcessor::saveBalanceReference() {
     if(autoMixState()!=AutoMixState::ready||!autoResult.balanceValid)return;
     balanceTargetSub.store(float(autoResult.balanceSubDb));balanceTargetBody.store(float(autoResult.balanceBodyDb));balanceTargetValid.store(true);

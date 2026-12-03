@@ -10,9 +10,9 @@
 namespace bassdeamon {
 
 struct PhaseCheckResult {
-    double degrees=0, anchorDegrees=0, referenceHz=0;
+    double degrees=0, referenceHz=0;
     uint32_t revision=0;
-    bool valid=false, stable=false;
+    bool valid=false;
 };
 
 // Compare the simultaneous mono signals in a narrow band around REF. The
@@ -31,7 +31,6 @@ public:
     }
 
     void reset() noexcept {
-        voteCount=0;
         samples=lastReading=0;
         measurement={};
         oscillator={1,0};
@@ -103,18 +102,6 @@ private:
         measurement.valid=true;
         measurement.degrees=std::arg(cross)*180/pi;
         lastReading=samples;
-        if (voteCount==votes.size()) {
-            votes[0]=votes[1];
-            votes[1]=votes[2];
-            --voteCount;
-        }
-        votes[voteCount++]={cross/std::abs(cross),samples};
-        if (voteCount<votes.size() || samples-votes.front().sample>rate*8.) return;
-        const double angle=std::arg(votes[0].direction+votes[1].direction+votes[2].direction);
-        measurement.stable=std::all_of(votes.begin(),votes.end(),[angle](const auto& vote) {
-            return std::abs(std::remainder(std::arg(vote.direction)-angle,2*pi))<=20*pi/180;
-        });
-        if (measurement.stable) measurement.anchorDegrees=angle*180/pi;
     }
 
     void resetHit() noexcept {
@@ -128,11 +115,9 @@ private:
     std::complex<double> oscillator{1},step{1},cross{};
     std::array<std::complex<double>,2> filteredOnce{},components{};
     std::array<double,2> envelopes{};
-    struct Vote { std::complex<double> direction; uint64_t sample=0; };
-    std::array<Vote,3> votes{};
     PhaseCheckResult measurement;
     double crossMagnitude=0,kickPeak=0;
-    std::size_t overlapSamples=0,voteCount=0,hitSamples=0,quietSamples=0,quietGap=0,hitLimit=0;
+    std::size_t overlapSamples=0,hitSamples=0,quietSamples=0,quietGap=0,hitLimit=0;
     uint64_t samples=0,lastReading=0;
     uint32_t revision=0;
     bool streaming=false;
