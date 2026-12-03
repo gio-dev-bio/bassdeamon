@@ -445,7 +445,7 @@ inline AutoMixResult analyzeAutoMix(const std::vector<AutoMixFrame>& audio, doub
     const double cut = std::min(std::clamp(1.5 + fraction * 14, 2., 6.), upperLimit);
     if (hasResidualOverlap && cut > .10) {
         propose("unmask.on", settings.unmask, 1);
-        propose("unmask.controlDb", settings.unmaskDirect, 1);
+        if (settings.unmaskBandLimit == 0) propose("unmask.controlDb", settings.unmaskDirect, 1);
         if (!settings.unmaskTrack)
             propose("unmask.frequency", settings.unmaskFrequency, unmaskFocus);
         propose("unmask.width", settings.unmaskWidth, .5);

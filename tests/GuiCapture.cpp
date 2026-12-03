@@ -180,6 +180,37 @@ int captureGui(const juce::File& output){
     if(*std::max_element(mask.begin(),mask.end())>=.12f){std::cerr<<"POST retains red after 20 dB attenuation\n";return 1;}
     selectViewForCapture(true);if(!save(output.getSiblingFile("GUI-Post-20dB.png")))return 1;
     selectViewForCapture(false);if(!save(output.getSiblingFile("GUI-Pre-20dB.png")))return 1;
+    // Capture the approved four-band example from the plugin's real audio.
+    p.setRawTheme(true);
+    gui->syncTheme();
+    p.setAnalyzerRefreshHz(30);
+    setValue("kickEq.on",0);
+    setValue("duck.on",0);
+    setValue("unmask.track",1);
+    setValue("unmask.bands",3);
+    setValue("unmask.attenuation",12);
+    setValue("view.maxHz",300);
+    selectViewForCapture(true);
+    for (int block=0; block<640; ++block) {
+        for (int n=0; n<256; ++n) {
+            const double t=(block*256+n)/48000.;
+            double partials=0;
+            for (double hz : {55.,97.,150.,226.}) partials+=std::sin(2*bassdeamon::pi*hz*t);
+            buffer.setSample(0,n,float(.18*partials));
+            buffer.setSample(1,n,float(.18*partials));
+            buffer.setSample(2,n,float(.075*partials));
+        }
+        p.processBlock(buffer,midi);
+        if (block%6==0) visualTick();
+    }
+    const auto centres=gui->visualUnmaskResponse.bandCentres();
+    if (std::count_if(centres.begin(),centres.end(),[](double hz){return hz>0;})!=4 ||
+        !gui->unmaskBands->isVisible()) {
+        std::cerr<<"The RAW POST capture is missing active Unmask bands or the selector" << '\n';
+        return 1;
+    }
+    if (!save(output.getSiblingFile("GUI-Raw-Unmask-4-Bands.png"))) return 1;
+    std::cout<<"PASS RAW capture shows four simultaneous Unmask bands"<<'\n';
     std::cout<<output.getFullPathName()<<'\n';return 0;
 }
 

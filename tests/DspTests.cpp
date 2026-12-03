@@ -462,6 +462,62 @@ int main() {
             render(duck, duckOnly, &kick, focused);
             require(std::abs(db(rms(wet, sr) / rms(duckOnly, sr))) < .05, "Unmask recut a fundamental already cleared by Duck");
         }
+        {
+            constexpr int sr = 44100;
+            constexpr std::array<double, 4> shared{55, 97, 150, 226};
+            constexpr double unmatched = 340;
+            Signal bass(sr * 3), kick(sr * 3);
+            for (size_t n = 0; n < bass.size(); ++n) {
+                for (double hz : shared) {
+                    const double wave = std::sin(2*pi*hz*n/sr);
+                    bass[n] += float(.18*wave);
+                    kick[n] += float(.075*wave);
+                }
+                bass[n] += float(.1*std::sin(2*pi*unmatched*n/sr));
+            }
+            Settings settings = bypass();
+            settings.unmask = settings.unmaskDirect = true;
+            settings.unmaskAttenuationDb = 12;
+            for (int limit = 1; limit <= maxUnmaskBands; ++limit) {
+                Engine engine;
+                engine.prepare(sr);
+                settings.unmaskBandLimit = limit;
+                auto wet = bass;
+                render(engine, wet, &kick, settings, 127);
+                const auto response = engine.unmaskResponse(settings, 1);
+                const auto centres = response.bandCentres();
+                require(std::count_if(centres.begin(), centres.end(), [](double hz) { return hz > 0; }) == limit,
+                        "Analyzer is missing simultaneously active Unmask bands");
+                for (double centre : centres) {
+                    if (centre <= 0) continue;
+                    const auto closest = std::min_element(shared.begin(), shared.end(),
+                        [&](double a, double b) { return std::abs(a-centre) < std::abs(b-centre); });
+                    require(std::abs(*closest-centre) < 2., "Unmask selected an unrelated band");
+                    const double measured = db(projection(wet,*closest,2*sr,sr) / projection(bass,*closest,2*sr,sr));
+                    require(measured < -5. && std::abs(measured-response.gainDb(*closest,sr)) < .8,
+                            "One of the visible filters does not match the audio cut");
+                }
+            }
+
+            // The same four overlaps exist at PRE, but Full Band Duck brings
+            // all of them below the kick. Unmask must leave the output alone.
+            settings.duck = true;
+            settings.duckAmountDb = 24;
+            settings.duckAttackMs = 0;
+            Engine adaptive, duckOnly;
+            adaptive.prepare(sr);
+            duckOnly.prepare(sr);
+            auto wet = bass, reference = bass;
+            render(adaptive, wet, &kick, settings, 127);
+            const auto response = adaptive.unmaskResponse(settings, 1);
+            settings.unmask = false;
+            render(duckOnly, reference, &kick, settings, 512);
+            require(response.centreHz == 0 &&
+                    std::equal(wet.begin()+2*sr, wet.end(), reference.begin()+2*sr),
+                    "Unmask kept cutting after Duck brought all bands under the kick");
+            std::cout << "PASS adjustable 1–4 bands / visual centres match rendered cuts / threshold after Duck\n";
+        }
+
         std::cout << "PASS Unmask exact fundamental / light and severe harmonic overlap / post-Duck overlap\n";
 
         for (double sr : {44100., 48000., 96000.}) {

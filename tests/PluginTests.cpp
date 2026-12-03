@@ -46,6 +46,7 @@ int main(int argc, char** argv) {
         set(p, "phase.delay", 2.25f); set(p, "phase.invert", 1); set(p, "unmask.agcLock", 1);
         set(p, "unmask.hold", 1); set(p, "unmask.width", 0.75f);
         set(p, "duck.amount", 18);
+        set(p, "unmask.bands", 3);
         p.selectAB(1); set(p, "phase.delay", 3.5f); p.selectAB(0);
         require(std::abs(p.parameters.getRawParameterValue("phase.delay")->load()-2.25f) < 0.001f, "A/B recall failed");
         juce::MemoryBlock state; p.getStateInformation(state);
@@ -54,6 +55,7 @@ int main(int argc, char** argv) {
         require(restored.parameters.getRawParameterValue("phase.invert")->load() == 1, "Polarity state lost");
         require(restored.parameters.getRawParameterValue("unmask.agcLock")->load() == 1, "AGC lock state lost");
         require(restored.parameters.getRawParameterValue("unmask.hold")->load() == 1, "Focus HOLD state lost");
+        require(restored.parameters.getRawParameterValue("unmask.bands")->load() == 3, "Unmask band count state lost");
         require(std::abs(restored.parameters.getRawParameterValue("unmask.width")->load()-0.75f) < 0.001f, "Width state lost");
         require(std::abs(restored.parameters.getRawParameterValue("duck.amount")->load()-18) < .001f,
                 "Saved Duck depth changed after the range extension");
@@ -75,6 +77,18 @@ int main(int argc, char** argv) {
         restored.setStateInformation(legacyBytes.getData(), static_cast<int>(legacyBytes.getSize()));
         require(std::abs(restored.parameters.getRawParameterValue("unmask.width")->load()-0.55f) < 0.001f, "Legacy width default was not restored");
         require(restored.parameters.getRawParameterValue("unmask.hold")->load() == 0, "Legacy HOLD default was not restored");
+        auto depthState = p.parameters.copyState();
+        depthState.setProperty("schemaVersion", 12, nullptr);
+        depthState.getChildWithProperty("id", "unmask.controlDb").setProperty("value", 0, nullptr);
+        depthState.getChildWithProperty("id", "unmask.amount").setProperty("value", .5, nullptr);
+        depthState.getChildWithProperty("id", "unmask.maxCut").setProperty("value", 3, nullptr);
+        juce::MemoryBlock depthBytes;
+        juce::AudioProcessor::copyXmlToBinary(*depthState.createXml(), depthBytes);
+        restored.setStateInformation(depthBytes.getData(), int(depthBytes.getSize()));
+        require(restored.parameters.getRawParameterValue("unmask.bands")->load() == 1,
+                "The old Unmask preset did not inherit the two-band default");
+        require(std::abs(restored.parameters.getRawParameterValue("unmask.attenuation")->load()-6.f) < .001f,
+                "Legacy Depth was not mapped to the attenuation ceiling");
         // New state fields and legacy migration on an already configured instance.
         set(p,"tube.on",1);set(p,"tube.drive",9);set(p,"tube.source",210);set(p,"tube.agcLock",1);
         p.getStateInformation(state);restored.setStateInformation(state.getData(),int(state.getSize()));

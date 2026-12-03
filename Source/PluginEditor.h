@@ -130,9 +130,9 @@ private:
     std::unique_ptr<State::SliderAttachment> glueAttackAttachment,glueReleaseAttachment;
     Knob *unmaskAttackKnob=nullptr,*unmaskReleaseKnob=nullptr,*unmaskWidthKnob=nullptr;
     juce::TextButton unmaskAdvanced{"ADVANCED"};
-    juce::Component *unmaskChannel=nullptr,*unmaskAutoFocus=nullptr,*unmaskHoldFocus=nullptr,*unmaskReleaseNote=nullptr;
+    juce::Component *unmaskChannel=nullptr,*unmaskAutoFocus=nullptr,*unmaskBands=nullptr,*unmaskReleaseNote=nullptr;
     juce::Component* unmaskDelta=nullptr;
-    std::array<juce::Component*,4> unmaskAdvancedControls{};
+    std::array<juce::Component*,3> unmaskAdvancedControls{};
     bool showUnmaskAdvanced=false;
     juce::TextButton learn{"LEARN + APPLY"},aButton{"A"},bButton{"B"};
     juce::TextButton undoButton{"UNDO"},redoButton{"REDO"};
@@ -169,7 +169,7 @@ private:
     std::unique_ptr<State::ComboBoxAttachment> ceilingAttachment;
     juce::Slider output;
     std::unique_ptr<State::SliderAttachment> outputAttachment;
-    Knob *frequencyKnob=nullptr,*attenuationKnob=nullptr,*depthKnob=nullptr;
+    Knob *frequencyKnob=nullptr,*attenuationKnob=nullptr;
     juce::Image grain;
     std::array<float,bassdeamon::bandCount> bass{},kick{},cut{};
     std::array<float,3> compensation{};

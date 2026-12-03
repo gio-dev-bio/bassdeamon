@@ -200,18 +200,15 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     addSwitch("phase.rotate","LEGACY AP",{610,654,150,28},"Enable the legacy all-pass at zero rotation.");
     learn.setBounds(438,688,150,28);face.addAndMakeVisible(learn);learn.onClick=[this]{processor.requestLearn();};
     learn.setTooltip("Analyse four seconds. A reliable result enables PHASE and replaces manual rotation with the learned delay and polarity.");
-    depthKnob=&addKnob("unmask.amount","DEPTH","",true,{},"Maximum spectral unmasking amount. The kick is never summed into the bass.");
     attenuationKnob=&addKnob("unmask.attenuation","ATTENUATION"," dB",false,{830,448,170,184},
-                            "Maximum dynamic cut before Auto Gain. Auto Focus follows overlap after Duck, with a 6 dB ceiling for unverified low bands and up to 4 dB for shared upper peaks.");
+                            "Maximum cut per band before Auto Gain. In Auto Focus, Unmask reduces bass bands that exceed the kick after Duck.");
     attenuationKnob->slider.textFromValueFunction=[](double value){return (value>0?juce::String("-"):juce::String{})+juce::String(value,1)+" dB";};
     attenuationKnob->slider.valueFromTextFunction=[](const juce::String& text){return std::abs(text.getDoubleValue());};attenuationKnob->slider.updateText();
     frequencyKnob=&addKnob("unmask.frequency","MANUAL FOCUS"," Hz",false,{},"Manual focus frequency, available when AUTO FOCUS is off.");
     unmaskWidthKnob=&addKnob("unmask.width","WIDTH","",true,{},"Width of the focus region and dynamic EQ bands.");
     unmaskAttackKnob=&addKnob("unmask.attack","ATTACK"," ms",false,{},"Dynamic cut attack, 0 to 50 ms.");
     unmaskReleaseKnob=&addKnob("unmask.release","RELEASE"," ms",false,{},"Dynamic cut recovery, 30 to 500 ms.");
-    addSwitch("unmask.controlDb","dB CONTROL",{},"On: calibrated attenuation knob in dB. Off: previous DEPTH percentage algorithm, retained for existing sessions.");
-    addSwitch("unmask.track","AUTO FOCUS",{},"Follow the strongest low-end overlap at the UNMASK input, after Duck. A learned kick frequency gives nearby bands priority.");
-    addSwitch("unmask.hold","HOLD FOCUS",{},"Hold the current auto focus frequency. The dynamic gain reduction remains active.");
+    addSwitch("unmask.track","AUTO FOCUS",{},"Follow the strongest shared bands where the bass remains louder than the kick after Duck.");
     addSwitch("unmask.delta","DELTA",{},"Audition the bass removed by UNMASK, before its Auto Gain and output trim.");
     output.setSliderStyle(juce::Slider::LinearHorizontal);output.setTextBoxStyle(juce::Slider::TextBoxRight,false,78,24);
     output.setTextValueSuffix(" dB");output.setNumDecimalPlacesToDisplay(1);output.setScrollWheelEnabled(false);
@@ -321,6 +318,8 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     focusMaxAttachment=std::make_unique<State::SliderAttachment>(processor.parameters,"unmask.focusMaxHz",focusMax);
     focusMin.setNumDecimalPlacesToDisplay(1);
     focusMax.setNumDecimalPlacesToDisplay(1);
+    addChoice("unmask.bands",{"1","2","3","4"},{});
+    choices.back()->box.setTooltip("Maximum number of simultaneous bands in Auto Focus.");
     addChoice("unmask.stereoMode",{"STEREO","MID","SIDE"},{});
     choices.back()->box.setTooltip("UNMASK target. MID processes the common signal; SIDE processes the difference. SIDE has no effect on mono bass.");
     addChoice("glue.timing",{"AUTO","MS","SYNC"},{249,623,122,26});
@@ -890,9 +889,9 @@ void BassDeamonEditor::layoutUnmask() {
     face.addAndMakeVisible(unmaskAdvanced);
 
     attenuationKnob->setBounds(847,620,144,112);
-    depthKnob->setBounds(attenuationKnob->getBounds());
     unmaskWidthKnob->setBounds(994,620,144,112);
     unmaskChannel=position("unmask.stereoMode",{938,583,102,25});
+    unmaskBands=position("unmask.bands",{1012,510,65,24});
     unmaskAutoFocus=position("unmask.track",{821,733,102,27});
     frequencyKnob->slider.setSliderStyle(juce::Slider::LinearBar);
     frequencyKnob->slider.setTextBoxStyle(juce::Slider::TextBoxLeft,false,122,24);
@@ -904,8 +903,7 @@ void BassDeamonEditor::layoutUnmask() {
     unmaskAdvancedControls={
         position("unmask.agc",{821,543,104,25}),
         position("unmask.agcLock",{936,543,104,25}),
-        position("unmask.timing",{821,583,102,25}),
-        position("unmask.controlDb",{1047,583,104,25})
+        position("unmask.timing",{821,583,102,25})
     };
     unmaskAttackKnob->setBounds(1044,timingAttackY,100,timingFieldHeight);
     unmaskReleaseKnob->setBounds(1044,timingReleaseY,100,timingFieldHeight);
@@ -916,7 +914,6 @@ void BassDeamonEditor::layoutUnmask() {
         field->resized();
     }
     unmaskReleaseNote=position("unmask.releaseNote",{1044,timingReleaseY,100,timingFieldHeight});
-    unmaskHoldFocus=position("unmask.hold",{1047,543,104,25});
     focusMin.setBounds(821,733,87,25);
     focusMax.setBounds(917,733,87,25);
     refreshUnmaskControls();
@@ -928,10 +925,9 @@ void BassDeamonEditor::refreshUnmaskControls() {
     };
     const bool advanced=showUnmaskAdvanced;
     const bool autoFocus=active("unmask.track");
-    const bool direct=active("unmask.controlDb");
     const bool sync=active("unmask.timing");
-    attenuationKnob->setVisible(!advanced && direct);
-    depthKnob->setVisible(!advanced && !direct);
+    attenuationKnob->setVisible(!advanced);
+    unmaskBands->setVisible(!advanced && autoFocus);
     unmaskWidthKnob->setVisible(!advanced);
     frequencyKnob->setVisible(!advanced && !autoFocus);
     unmaskAutoFocus->setVisible(!advanced);
@@ -943,7 +939,6 @@ void BassDeamonEditor::refreshUnmaskControls() {
     unmaskReleaseNote->setVisible(advanced && sync);
     focusMin.setVisible(advanced && autoFocus);
     focusMax.setVisible(advanced && autoFocus);
-    unmaskHoldFocus->setVisible(advanced && autoFocus);
 }
 void BassDeamonEditor::createTexture(){
     grain=juce::Image(juce::Image::ARGB,1200,870,true);juce::Random random(0xBADB00B);
@@ -1058,7 +1053,7 @@ void BassDeamonEditor::paintConsole(juce::Graphics& g) {
             console::text(g,"FOCUS MAX",{917,715,87,16},11,console::muted);
         }
     } else if (processor.parameters.getRawParameterValue("unmask.track")->load()>.5f) {
-        console::text(g,"FOCUS "+juce::String(focus,1)+" Hz",{955,512,125,22},12,console::muted);
+        console::text(g,"BANDS",{955,512,54,22},12,console::muted);
     }
     console::text(g,"ATTACK",{655,timingAttackY-19,100,19},12,console::muted);
     console::text(g,"RELEASE",{655,timingReleaseY-19,100,19},12,console::muted);
@@ -1128,9 +1123,11 @@ void BassDeamonEditor::paintSpectrum(juce::Graphics& g) {
         juce::String readout = "UNMASK";
         if (response.mode == bassdeamon::UnmaskStereoMode::mid) readout += " MID";
         if (response.mode == bassdeamon::UnmaskStereoMode::side) readout += " SIDE";
-        readout += "  " + describeCut(response.centreHz);
-        if (response.upperCentreHz > 0 && response.gainDb(response.upperCentreHz, displaySampleRate) < -.05)
-            readout += "     |     " + describeCut(response.upperCentreHz);
+        auto centres = response.bandCentres();
+        std::sort(centres.begin(), centres.end());
+        for (double hz : centres)
+            if (hz > 0 && response.gainDb(hz, displaySampleRate) < -.05)
+                readout += "  |  " + describeCut(hz);
         console::text(g,readout,{514,433,628,14},13,unmaskTrace,juce::Justification::centredRight);
     }
 }
@@ -1284,7 +1281,7 @@ int BassDeamonEditor::paintSpectrumPlot(juce::Graphics& g,juce::Rectangle<float>
                 g.strokePath(visualUnmaskPath,juce::PathStrokeType(4.4f));
                 g.setColour(unmaskTrace);
                 g.strokePath(visualUnmaskPath,juce::PathStrokeType(2.2f));
-                for (double hz : {visualUnmaskResponse.centreHz, visualUnmaskResponse.upperCentreHz}) {
+                for (double hz : visualUnmaskResponse.bandCentres()) {
                     if (hz <= 0 || hz < minimum || hz > maximum) continue;
                     const double level = visualUnmaskResponse.gainDb(hz, displaySampleRate);
                     if (level >= -.05) continue;

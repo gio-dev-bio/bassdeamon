@@ -1,7 +1,7 @@
 name: BassDeamon macOS Universal
 on:
   push:
-    branches: ['build/bassdeamon-1.0.20-universal']
+    branches: ['build/bassdeamon-1.0.21-universal']
   workflow_dispatch:
 permissions:
   contents: read
@@ -33,6 +33,18 @@ jobs:
         run: ctest --test-dir build -C Release --parallel 2 --verbose --output-log validation-results.txt
       - name: Check host bypass, stereo sidechain and Analyzer POST
         run: build/plugin_tests_artefacts/Release/plugin_tests --signals "$RUNNER_TEMP/bassdeamon-signal-audit"
+      - name: Render RAW Main, Advanced and four-band POST
+        run: |
+          mkdir -p gui-review
+          build/plugin_tests_artefacts/Release/plugin_tests --capture "$PWD/gui-review/GUI-Classic.png"
+          test -s gui-review/GUI-Raw.png
+          test -s gui-review/GUI-Raw-Advanced.png
+          test -s gui-review/GUI-Raw-Unmask-4-Bands.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BassDeamon-GUI-Review
+          path: gui-review/GUI-Raw*.png
+          if-no-files-found: error
       - name: Verify architectures and sign the plugin bundle
         run: |
           bundle=build/BassDeamon_artefacts/Release/VST3/BassDeamon.vst3

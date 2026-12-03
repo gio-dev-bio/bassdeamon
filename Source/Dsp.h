@@ -27,6 +27,7 @@ inline double noteMilliseconds(int note,double bpm) noexcept {
 }
 struct AgcSettings { bool enabled = false, locked = false; };
 enum class UnmaskStereoMode { stereo, mid, side };
+inline constexpr int maxUnmaskBands = 4;
 inline constexpr double maxDuckDepthDb = 24.;
 inline constexpr double defaultPeakDuckCeilingDb = -6.;
 
@@ -78,6 +79,7 @@ struct Settings {
     bool unmask = true, delta = false;
     double unmaskAmount = 0.4, outputDb = 0.0, balanceTrimDb=0;
     bool unmaskDirect=false;double unmaskAttenuationDb=6;
+    int unmaskBandLimit = 0;
     std::array<AgcSettings, 3> agc{};
     UnmaskStereoMode unmaskStereoMode = UnmaskStereoMode::stereo;
     double unmaskFocusMinHz = 30, unmaskFocusMaxHz = 250;
@@ -227,6 +229,11 @@ inline double allPassDegrees(double hz, double corner, double rate) noexcept {
 struct UnmaskResponse {
     std::array<Biquad, bandCount> distributed{};
     Biquad bell, upperBell;
+    std::array<double, maxUnmaskBands> centres{};
+
+    std::array<double, maxUnmaskBands> bandCentres() const noexcept {
+        return centres[0] > 0 ? centres : std::array<double, maxUnmaskBands>{centreHz, upperCentreHz};
+    }
     double wet = 0, direct = 0, activity = 0, centreHz = 0, upperCentreHz = 0;
     UnmaskStereoMode mode = UnmaskStereoMode::stereo;
 
@@ -459,6 +466,8 @@ public:
         directWeightDenominator = std::max(1e-12, *std::max_element(focusWeights.begin(),focusWeights.end()));
         setUnmaskFundamental(0);
         resetUnmaskUpperCut();
+        adaptiveUnmask = false;
+        adaptiveBells = {};
         unmaskKickWeight = 0;
         unmaskKeySpanDb = 30.;
         unmaskAgcSamples = 0;
@@ -532,6 +541,8 @@ public:
         bassE.fill(0); kickE.fill(0); focusBassE.fill(0);
         setUnmaskFundamental(0);
         resetUnmaskUpperCut();
+        adaptiveUnmask = false;
+        adaptiveBells = {};
         unmaskKickWeight = 0;
         unmaskKeySpanDb = 30.;
         unmaskAgcSamples = 0;
@@ -578,8 +589,13 @@ public:
         const double sideTarget = s.unmaskStereoMode == UnmaskStereoMode::mid ? 0 : 1;
         const double focusLow = std::clamp(std::min(s.unmaskFocusMinHz, s.unmaskFocusMaxHz), 30.0, 250.0);
         const double focusHigh = std::clamp(std::max(s.unmaskFocusMinHz, s.unmaskFocusMaxHz), 30.0, 250.0);
-        const double learnedRoot = s.unmaskDirect && s.unmaskTrack ? unmaskReferenceInRange(s) : 0;
-        if (learnedRoot != unmaskRootHz) setUnmaskFundamental(learnedRoot);
+        const bool adaptive = s.unmaskTrack && s.unmaskBandLimit > 0;
+        const double learnedRoot = !adaptive && s.unmaskDirect && s.unmaskTrack ? unmaskReferenceInRange(s) : 0;
+        if (learnedRoot != unmaskRootHz || adaptive != adaptiveUnmask) {
+            adaptiveUnmask = adaptive;
+            adaptiveBells = {};
+            setUnmaskFundamental(learnedRoot);
+        }
         const double width = std::clamp(s.unmaskWidth, 0.0, 1.0);
         const double filterQTarget = 3.5 - 2.6 * width;
         const double directQTarget = s.unmaskTrack ? 8 - 2.5 * width : filterQTarget;
@@ -599,6 +615,7 @@ public:
         }
         meters.unmaskAttackMs=std::clamp(s.unmaskAttackMs,0.0,50.0);
         meters.unmaskReleaseMs=s.unmaskSync?noteMilliseconds(s.unmaskReleaseNote,bpm):std::clamp(s.unmaskReleaseMs,30.0,500.0);
+        const double bandReplacementA = adaptive ? pole(8., sampleRate) : 0.;
         cutAttackA = pole(meters.unmaskAttackMs, sampleRate);
         cutReleaseA = pole(meters.unmaskReleaseMs, sampleRate);
         const double trimTarget = gain(std::clamp(s.outputDb, -24.0, 12.0));
@@ -814,7 +831,7 @@ public:
                     releaseMs=s.glueTiming==2?noteMilliseconds(s.glueReleaseNote,bpm):std::clamp(s.glueReleaseMs,1.0,4000.0);
                 }
                 attackA = pole(attackMs, sampleRate); releaseA = pole(releaseMs, sampleRate);
-                if (s.unmaskTrack && !s.unmaskHold) {
+                if (!adaptive && s.unmaskTrack && !s.unmaskHold) {
                     updateAutoFocus(s.kickReferenceHz, focusLow, focusHigh, s.unmaskDirect);
                 } else {
                     focusCandidate = -1;
@@ -1035,42 +1052,6 @@ public:
                 return mid * centre * centre + side * difference * difference;
             };
             const double unmaskInputPower = selectedPower(beforeUnmask);
-            const double keySpan = s.unmaskDirect ? unmaskKeySpanDb : 30.;
-            if (s.unmaskDirect && s.unmaskTrack) {
-                unmaskBassReference = follow(unmaskBassReference, unmaskInputPower, bandA);
-                unmaskKickReference = follow(unmaskKickReference, kp, bandA);
-            }
-            if (learnedRoot > 0) {
-                std::array<double, 2> lowBass{}, lowKick{}, earlyKick{};
-                for (int c = 0; c < channels; ++c) lowBass[c] = fundamentalBass[c].tick(beforeUnmask[c]);
-                for (int c = 0; c < 2; ++c) lowKick[c] = fundamentalKick[c].tick(k[c], &earlyKick[c]);
-                rootBassPower = follow(rootBassPower, selectedPower(lowBass), bandA);
-                rootKickPower = follow(rootKickPower, power(lowKick, 2), bandA);
-                earlyRootKickPower = follow(earlyRootKickPower, power(earlyKick, 2), kickFastA);
-                // The first section responds sooner at the start of a hit.
-                // Use it for balance while the narrower detector confirms overlap.
-                if (controlCounter == 0)
-                    rootActivity = unmaskFundamentalActivity(rootBassPower, rootKickPower, unmaskBassReference,
-                                                              unmaskKickReference, earlyRootKickPower * .5, keySpan);
-                for (size_t band = 0; band < upperBandCount; ++band) {
-                    auto& detector = upperDetectors[band];
-                    std::array<double, 2> highBass{}, highKick{};
-                    for (int c = 0; c < channels; ++c) highBass[c] = detector.bass[c].tick(beforeUnmask[c]);
-                    for (int c = 0; c < 2; ++c) highKick[c] = detector.kick[c].tick(k[c]);
-                    detector.bassPower = follow(detector.bassPower, selectedPower(highBass), bandA);
-                    detector.kickPower = follow(detector.kickPower, power(highKick, 2), bandA);
-                }
-            }
-            // Auto Focus and gain detection share the input of Unmask. The
-            // tracker cannot chase bass energy that Duck has already removed.
-            if (s.unmaskTrack) {
-                for (size_t band = 0; band < frequencies.size(); ++band) {
-                    std::array<double, 2> filtered{};
-                    for (int c = 0; c < channels; ++c)
-                        filtered[c] = focusBassFilters[band][c].tick(beforeUnmask[c]);
-                    focusBassE[band] = follow(focusBassE[band], selectedPower(filtered), bandA);
-                }
-            }
             const auto applySelectedChange = [&](std::array<double, 2>& signal, double left, double right) {
                 if (channels == 1) {
                     signal[0] += mid * left;
@@ -1081,76 +1062,130 @@ public:
                 signal[0] += centre + difference;
                 signal[1] += centre - difference;
             };
-            double maxCut = 0, directActivity = 0, legacyTarget = 0;
-            size_t directBand = 0;
-            auto legacy=x;
-            for (size_t b = 0; b < frequencies.size(); ++b) {
-                double be = 0, ke = 0;
-                std::array<double, 2> detectedBass{};
-                for (int c = 0; c < channels; ++c) {
-                    const double v = detectorsBass[b][c].tick(beforeUnmask[c]);
-                    detectedBass[c] = v;
-                    if (linked) be += v*v/channels;
+            double requestedCut = 0, appliedCut = 0;
+            if (adaptive) {
+                if (s.unmask) measureUnmaskBands(beforeUnmask, k, channels, selectedPower);
+                if (controlCounter == 0) {
+                    const double level = std::sqrt(kickFast) / std::max(kickHeld, 1e-12);
+                    const double body = std::clamp((level - .0631) / (.32 - .0631), 0., 1.);
+                    const double weight = s.unmask && kick ? body * body * (3 - 2 * body) : 0.;
+                    selectUnmaskBands(s.unmaskBandLimit, focusLow, focusHigh, directDepth, weight);
                 }
-                if (!linked) be = selectedPower(detectedBass);
-                for (int c = 0; c < 2; ++c) {
-                    const double v = detectorsKick[b][c].tick(k[c]); ke += v*v/2;
+                for (auto& bell : adaptiveBells) {
+                    requestedCut = std::max(requestedCut, bell.target);
+                    const double release = bell.replacing ? bandReplacementA : cutReleaseA;
+                    bell.cut = follow(bell.cut, bell.target, bell.target > bell.cut ? cutAttackA : release);
+                    if (bell.cut < .01 && bell.target == 0) bell.cut = 0;
+                    if (controlCounter == 0 && (bell.cut > 0 || bell.filters[0].b0 != 1.))
+                        setUnmaskBell(bell.filters, bell.hz, smoothedDirectQ, -bell.cut);
+                    if (bell.filters[0].b0 == 1.) continue;
+                    appliedCut = std::max(appliedCut, bell.cut);
+                    for (int c = 0; c < channels; ++c) x[c] = bell.filters[c].tick(x[c]);
                 }
-                bassE[b] = follow(bassE[b], be, bandA); kickE[b] = follow(kickE[b], ke, bandA);
-                // Overlap requires both signals. No kick => decay to unity, never duck full-band.
-                const double overlap = std::min(bassE[b], kickE[b]);
-                const double activity = unmaskActivity(overlap);
-                const double target = -unmaskDepth * activity * focusWeights[b];
-                legacyTarget = std::max(legacyTarget, -target);
-                cutDb[b] = follow(cutDb[b], target, target < cutDb[b] ? cutAttackA : cutReleaseA);
-                maxCut = std::max(maxCut, -cutDb[b]);
-                const double directEvidence = keySpan < 30 && kickE[b] < bassE[b]
-                    ? unmaskOverlapActivity(bassE[b], kickE[b], keySpan) : activity;
-                const double weightedActivity = directEvidence * focusWeights[b];
-                if (weightedActivity > directActivity) {
-                    directActivity = weightedActivity;
-                    directBand = b;
+                for (int c = 0; c < channels; ++c) x[c] = beforeUnmask[c] + unmaskMix * (x[c] - beforeUnmask[c]);
+            } else {
+                const double keySpan = s.unmaskDirect ? unmaskKeySpanDb : 30.;
+                if (s.unmaskDirect && s.unmaskTrack) {
+                    unmaskBassReference = follow(unmaskBassReference, unmaskInputPower, bandA);
+                    unmaskKickReference = follow(unmaskKickReference, kp, bandA);
                 }
-                for (int c = 0; c < channels; ++c) legacy[c] = filters[b][c].tick(legacy[c]);
-            }
-            const bool nearRoot = learnedRoot > 0 && std::abs(focusHz - learnedRoot) <= learnedRoot * .10;
-            const bool upperFocus = s.unmaskTrack && !nearRoot && isUnmaskUpperBand(focusHz, learnedRoot);
-            if (controlCounter == 0 && s.unmaskTrack) {
-                // As the kick fades, its weak tail must not drive a stronger
-                // cut just because the bass is now louder by comparison.
-                const double level = std::sqrt(kickFast) / std::max(kickHeld, 1e-12);
-                const double body = std::clamp((level - .0631) / (.32 - .0631), 0., 1.);
-                unmaskKickWeight = body * body * (3 - 2 * body);
-            }
-            const double kickWeight = s.unmaskTrack ? unmaskKickWeight : 1;
-            double targetDepth = directDepth;
-            if (s.unmaskTrack && !nearRoot) {
-                if (controlCounter == 0 && upperFocus)
-                    upperFocusLimitDb = kickWeight > 0 ? unmaskFocusedUpperCut(directBand, focusLow, focusHigh) : 0;
-                targetDepth = std::min(targetDepth, upperFocus ? upperFocusLimitDb : 6.);
-            }
-            const double directTarget = -targetDepth * kickWeight * (nearRoot ? rootActivity : directActivity / directWeightDenominator);
-            directCutDb=follow(directCutDb,directTarget,directTarget<directCutDb?cutAttackA:cutReleaseA);
-            if (controlCounter == 0) {
-                setUnmaskBell(directFilters, focusHz, smoothedDirectQ, directCutDb);
-                updateUnmaskUpperCut(nearRoot && s.unmask ? kickWeight : 0., s.unmaskHold,
-                                      focusLow, focusHigh, directDepth);
-            }
-            const double effectiveUpperTarget = nearRoot ? upperTargetDb : 0;
-            if (upperCutDb > 0 || effectiveUpperTarget > 0) {
-                const double release = !nearRoot || upperRetuning ? smoothA : cutReleaseA;
-                upperCutDb = follow(upperCutDb, effectiveUpperTarget, effectiveUpperTarget > upperCutDb ? cutAttackA : release);
-                if (upperCutDb < 1e-9) upperCutDb = 0;
-            }
-            if (controlCounter == 0 && (upperCutDb > 0 || upperFilters[0].b0 != 1))
-                setUnmaskBell(upperFilters, upperFrequency, 6., -upperCutDb);
-            const bool upperBellActive = upperFilters[0].b0 != 1;
-            directMix=follow(directMix,s.unmaskDirect?1:0,smoothA);
-            for (int c = 0; c < channels; ++c){
-                const double focused = directFilters[c].tick(beforeUnmask[c]);
-                const double direct = upperBellActive ? upperFilters[c].tick(focused) : focused;
-                const double processed=directMix==0?legacy[c]:directMix==1?direct:legacy[c]+directMix*(direct-legacy[c]);
-                x[c]=beforeUnmask[c]+unmaskMix*(processed-beforeUnmask[c]);
+                if (learnedRoot > 0) {
+                    std::array<double, 2> lowBass{}, lowKick{}, earlyKick{};
+                    for (int c = 0; c < channels; ++c) lowBass[c] = fundamentalBass[c].tick(beforeUnmask[c]);
+                    for (int c = 0; c < 2; ++c) lowKick[c] = fundamentalKick[c].tick(k[c], &earlyKick[c]);
+                    rootBassPower = follow(rootBassPower, selectedPower(lowBass), bandA);
+                    rootKickPower = follow(rootKickPower, power(lowKick, 2), bandA);
+                    earlyRootKickPower = follow(earlyRootKickPower, power(earlyKick, 2), kickFastA);
+                    // The first section responds sooner at the start of a hit.
+                    // Use it for balance while the narrower detector confirms overlap.
+                    if (controlCounter == 0)
+                        rootActivity = unmaskFundamentalActivity(rootBassPower, rootKickPower, unmaskBassReference,
+                                                                  unmaskKickReference, earlyRootKickPower * .5, keySpan);
+                    measureUnmaskBands(beforeUnmask, k, channels, selectedPower);
+                }
+                // Auto Focus and gain detection share the input of Unmask. The
+                // tracker cannot chase bass energy that Duck has already removed.
+                if (s.unmaskTrack) {
+                    for (size_t band = 0; band < frequencies.size(); ++band) {
+                        std::array<double, 2> filtered{};
+                        for (int c = 0; c < channels; ++c)
+                            filtered[c] = focusBassFilters[band][c].tick(beforeUnmask[c]);
+                        focusBassE[band] = follow(focusBassE[band], selectedPower(filtered), bandA);
+                    }
+                }
+                double maxCut = 0, directActivity = 0, legacyTarget = 0;
+                size_t directBand = 0;
+                auto legacy=x;
+                for (size_t b = 0; b < frequencies.size(); ++b) {
+                    double be = 0, ke = 0;
+                    std::array<double, 2> detectedBass{};
+                    for (int c = 0; c < channels; ++c) {
+                        const double v = detectorsBass[b][c].tick(beforeUnmask[c]);
+                        detectedBass[c] = v;
+                        if (linked) be += v*v/channels;
+                    }
+                    if (!linked) be = selectedPower(detectedBass);
+                    for (int c = 0; c < 2; ++c) {
+                        const double v = detectorsKick[b][c].tick(k[c]); ke += v*v/2;
+                    }
+                    bassE[b] = follow(bassE[b], be, bandA); kickE[b] = follow(kickE[b], ke, bandA);
+                    // Overlap requires both signals. No kick => decay to unity, never duck full-band.
+                    const double overlap = std::min(bassE[b], kickE[b]);
+                    const double activity = unmaskActivity(overlap);
+                    const double target = -unmaskDepth * activity * focusWeights[b];
+                    legacyTarget = std::max(legacyTarget, -target);
+                    cutDb[b] = follow(cutDb[b], target, target < cutDb[b] ? cutAttackA : cutReleaseA);
+                    maxCut = std::max(maxCut, -cutDb[b]);
+                    const double directEvidence = keySpan < 30 && kickE[b] < bassE[b]
+                        ? unmaskOverlapActivity(bassE[b], kickE[b], keySpan) : activity;
+                    const double weightedActivity = directEvidence * focusWeights[b];
+                    if (weightedActivity > directActivity) {
+                        directActivity = weightedActivity;
+                        directBand = b;
+                    }
+                    for (int c = 0; c < channels; ++c) legacy[c] = filters[b][c].tick(legacy[c]);
+                }
+                const bool nearRoot = learnedRoot > 0 && std::abs(focusHz - learnedRoot) <= learnedRoot * .10;
+                const bool upperFocus = s.unmaskTrack && !nearRoot && isUnmaskUpperBand(focusHz, learnedRoot);
+                if (controlCounter == 0 && s.unmaskTrack) {
+                    // As the kick fades, its weak tail must not drive a stronger
+                    // cut just because the bass is now louder by comparison.
+                    const double level = std::sqrt(kickFast) / std::max(kickHeld, 1e-12);
+                    const double body = std::clamp((level - .0631) / (.32 - .0631), 0., 1.);
+                    unmaskKickWeight = body * body * (3 - 2 * body);
+                }
+                const double kickWeight = s.unmaskTrack ? unmaskKickWeight : 1;
+                double targetDepth = directDepth;
+                if (s.unmaskTrack && !nearRoot) {
+                    if (controlCounter == 0 && upperFocus)
+                        upperFocusLimitDb = kickWeight > 0 ? unmaskFocusedUpperCut(directBand, focusLow, focusHigh) : 0;
+                    targetDepth = std::min(targetDepth, upperFocus ? upperFocusLimitDb : 6.);
+                }
+                const double directTarget = -targetDepth * kickWeight * (nearRoot ? rootActivity : directActivity / directWeightDenominator);
+                directCutDb=follow(directCutDb,directTarget,directTarget<directCutDb?cutAttackA:cutReleaseA);
+                if (controlCounter == 0) {
+                    setUnmaskBell(directFilters, focusHz, smoothedDirectQ, directCutDb);
+                    updateUnmaskUpperCut(nearRoot && s.unmask ? kickWeight : 0., s.unmaskHold,
+                                          focusLow, focusHigh, directDepth);
+                }
+                const double effectiveUpperTarget = nearRoot ? upperTargetDb : 0;
+                if (upperCutDb > 0 || effectiveUpperTarget > 0) {
+                    const double release = !nearRoot || upperRetuning ? smoothA : cutReleaseA;
+                    upperCutDb = follow(upperCutDb, effectiveUpperTarget, effectiveUpperTarget > upperCutDb ? cutAttackA : release);
+                    if (upperCutDb < 1e-9) upperCutDb = 0;
+                }
+                if (controlCounter == 0 && (upperCutDb > 0 || upperFilters[0].b0 != 1))
+                    setUnmaskBell(upperFilters, upperFrequency, 6., -upperCutDb);
+                const bool upperBellActive = upperFilters[0].b0 != 1;
+                directMix=follow(directMix,s.unmaskDirect?1:0,smoothA);
+                for (int c = 0; c < channels; ++c){
+                    const double focused = directFilters[c].tick(beforeUnmask[c]);
+                    const double direct = upperBellActive ? upperFilters[c].tick(focused) : focused;
+                    const double processed=directMix==0?legacy[c]:directMix==1?direct:legacy[c]+directMix*(direct-legacy[c]);
+                    x[c]=beforeUnmask[c]+unmaskMix*(processed-beforeUnmask[c]);
+                }
+                appliedCut = s.unmaskDirect ? std::max(-directCutDb, upperCutDb) : maxCut;
+                requestedCut = s.unmaskDirect ? std::max(-directTarget, effectiveUpperTarget) : legacyTarget;
             }
             // Identical L/R filters commute with the M/S matrix. Project their
             // correction, keeping filter history continuous across mode changes.
@@ -1161,7 +1196,7 @@ public:
             }
             const auto afterUnmask = x;
             if (unmaskAgcAvailable) {
-                if ((s.unmaskDirect ? std::max(-directTarget, effectiveUpperTarget) : legacyTarget) > .10) unmaskAgcSamples = unmaskAgcHold;
+                if (requestedCut > .10) unmaskAgcSamples = unmaskAgcHold;
                 else if (unmaskAgcSamples > 0) --unmaskAgcSamples;
             }
             const double unmaskAgc = compensate(2, unmaskInputPower, selectedPower(x), unmaskMix, unmaskAgcSamples > 0);
@@ -1215,7 +1250,7 @@ public:
             outputPowerMeter = follow(outputPowerMeter,
                 static_cast<double>(bass[0][n])*bass[0][n]/channels
                 + (channels == 2 ? static_cast<double>(bass[1][n])*bass[1][n]/channels : 0), energyA);
-            meters.unmaskReductionDb = (s.unmaskDirect ? std::max(-directCutDb, upperCutDb) : maxCut) * unmaskMix;
+            meters.unmaskReductionDb = appliedCut * unmaskMix;
             // Capture the applied coefficients when they are updated. The
             // cut may already be releasing by the end of the host block.
             if (unmaskPeak && controlCounter == 0 && meters.unmaskReductionDb >= unmaskPeak->activity)
@@ -1247,6 +1282,20 @@ public:
         const double projection = response.mode == UnmaskStereoMode::side
             ? (channels == 2 ? sideMix.value() : 0.) : midMix.value();
         response.wet = unmaskMix * globalRamp.value() * projection;
+        if (settings.unmaskTrack && settings.unmaskBandLimit > 0) {
+            if (response.wet > 1e-5) {
+                size_t count = 0;
+                for (const auto& band : adaptiveBells) {
+                    if (band.filters[0].b0 == 1.) continue;
+                    response.centres[count] = band.hz;
+                    response.distributed[count++] = band.filters[0];
+                }
+                response.centreHz = response.centres[0];
+                response.upperCentreHz = response.centres[1];
+                response.activity = meters.unmaskReductionDb * globalRamp.value() * projection;
+            }
+            return response;
+        }
         response.direct = directMix < 1e-6 ? 0 : directMix > 1 - 1e-6 ? 1 : directMix;
         if (response.wet > 1e-5) {
             response.centreHz = focusHz;
@@ -1269,10 +1318,11 @@ private:
         if (hz > 0) {
             for (auto* bank : {&fundamentalBass, &fundamentalKick})
                 for (auto& filter : *bank) filter.tune(hz, sampleRate);
-            // Survey beyond each edge so a candidate must be a peak rather
-            // than the skirt of a nearby louder tone.
+        }
+        if (hz > 0 || adaptiveUnmask) {
+            // Extra detector bands allow a peak fit at the range edges.
             const double spacing = std::exp(upperBandStep);
-            for (double frequency = hz * 1.45 / (spacing * spacing);
+            for (double frequency = (adaptiveUnmask ? 30. : hz * 1.45) / (spacing * spacing);
                  frequency < 250. * spacing * spacing * spacing && upperBandCount < upperDetectors.size();
                  frequency *= spacing) {
                 auto& detector = upperDetectors[upperBandCount++];
@@ -1281,6 +1331,86 @@ private:
                 for (auto* bank : {&detector.bass, &detector.kick})
                     for (auto& filter : *bank) filter.bandpass(frequency, 9., sampleRate);
             }
+        }
+    }
+
+    template<class SelectedPower>
+    void measureUnmaskBands(const std::array<double, 2>& bass, const std::array<double, 2>& kick,
+                            int channels, SelectedPower selectedPower) noexcept {
+        for (size_t band = 0; band < upperBandCount; ++band) {
+            auto& detector = upperDetectors[band];
+            std::array<double, 2> filteredBass{}, filteredKick{};
+            for (int c = 0; c < channels; ++c) filteredBass[c] = detector.bass[c].tick(bass[c]);
+            for (int c = 0; c < 2; ++c) filteredKick[c] = detector.kick[c].tick(kick[c]);
+            detector.bassPower = follow(detector.bassPower, selectedPower(filteredBass), bandA);
+            detector.kickPower = follow(detector.kickPower, power(filteredKick, 2), bandA);
+        }
+    }
+
+    void selectUnmaskBands(int limit, double low, double high, double depth, double weight) noexcept {
+        for (auto& bell : adaptiveBells) {
+            bell.target = 0;
+            bell.replacing = false;
+        }
+        if (depth <= 0 || weight <= 0) return;
+        struct Candidate { double hz = 0, cut = 0, score = 0; };
+        const auto nearby = [](double a, double b) { return std::abs(a - b) <= b * .08; };
+        std::array<Candidate, 40> candidates{};
+        const auto shared = [&](size_t i) {
+            return std::min(upperDetectors[i].bassPower, upperDetectors[i].kickPower);
+        };
+        for (size_t i = 2; i + 2 < upperBandCount; ++i) {
+            const auto& band = upperDetectors[i];
+            const double energy = shared(i), left = shared(i - 1), right = shared(i + 1);
+            if (energy <= 3.16227766e-7 || energy < std::max(left, right) || band.bassPower <= band.kickPower)
+                continue;
+            const auto hasPeak = [&](double UpperDetector::* power) {
+                const double local = std::max({upperDetectors[i-1].*power, band.*power, upperDetectors[i+1].*power});
+                return local > std::max(upperDetectors[i-2].*power, upperDetectors[i+2].*power);
+            };
+            if (!hasPeak(&UpperDetector::kickPower) || !hasPeak(&UpperDetector::bassPower)) continue;
+            const double hz = band.frequency * std::exp(upperBandStep * unmaskPeakOffset(left, energy, right));
+            if (hz < low || hz > high) continue;
+            const double cut = std::min(depth, 10. * std::log10(band.bassPower / band.kickPower)) * weight;
+            if (cut < .05) continue;
+            const bool alreadyActive = std::any_of(adaptiveBells.begin(), adaptiveBells.end(),
+                [&](const AdaptiveBell& bell) { return bell.cut >= .05 && nearby(bell.hz, hz); });
+            candidates[i] = {hz, cut, (band.bassPower - band.kickPower) * (alreadyActive ? 1.30 : 1.)};
+        }
+        std::array<Candidate, maxUnmaskBands> selected{};
+        for (int i = 0; i < std::clamp(limit, 1, maxUnmaskBands); ++i) {
+            const auto best = std::max_element(candidates.begin(), candidates.end(),
+                [](const Candidate& a, const Candidate& b) { return a.score < b.score; });
+            if (best->score == 0) break;
+            selected[i] = *best;
+            for (auto& candidate : candidates)
+                if (nearby(candidate.hz, selected[i].hz)) candidate.score = 0;
+        }
+        // Keep the filter state when the order of two peaks changes.
+        for (auto& bell : adaptiveBells) {
+            for (auto& candidate : selected) {
+                if (candidate.hz == 0 || !nearby(bell.hz, candidate.hz)) continue;
+                bell.hz = follow(bell.hz, candidate.hz, filterParameterA);
+                bell.target = candidate.cut;
+                candidate = {};
+                break;
+            }
+        }
+        for (const auto& candidate : selected) {
+            if (candidate.hz == 0) continue;
+            const auto free = std::find_if(adaptiveBells.begin(), adaptiveBells.end(),
+                [](const AdaptiveBell& bell) { return bell.cut == 0 && bell.target == 0 && bell.filters[0].b0 == 1.; });
+            // Let the old band release before replacing a filter slot.
+            if (free == adaptiveBells.end() ||
+                std::count_if(adaptiveBells.begin(), adaptiveBells.end(), [](const AdaptiveBell& bell) {
+                    return bell.cut > 0 || bell.target > 0 || bell.filters[0].b0 != 1.;
+                }) >= limit) {
+                for (auto& bell : adaptiveBells)
+                    if (bell.target == 0 && bell.cut > 0) bell.replacing = true;
+                break;
+            }
+            free->hz = candidate.hz;
+            free->target = candidate.cut;
         }
     }
 
@@ -1460,7 +1590,14 @@ private:
         double frequency = 0, bassPower = 0, kickPower = 0;
     };
     static constexpr double upperBandStep = .06931471805599453; // One tenth of an octave.
-    std::array<UpperDetector, 32> upperDetectors{};
+    std::array<UpperDetector, 40> upperDetectors{};
+    struct AdaptiveBell {
+        std::array<Biquad, 2> filters{};
+        double hz = 0, cut = 0, target = 0;
+        bool replacing = false;
+    };
+    std::array<AdaptiveBell, maxUnmaskBands> adaptiveBells{};
+    bool adaptiveUnmask = false;
     size_t upperBandCount = 0;
     std::array<Biquad, 2> upperFilters{};
     double upperFrequency = 0, upperTargetDb = 0, upperCutDb = 0, upperFocusLimitDb = 0;

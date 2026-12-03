@@ -3,7 +3,7 @@
 #include <optional>
 
 namespace {
-constexpr std::array<const char*, 79> ids{
+constexpr std::array<const char*, 80> ids{
     "glue.on", "glue.amount", "glue.lock", "phase.on", "phase.invert", "phase.delay",
     "phase.rotate", "phase.frequency", "unmask.on", "unmask.amount", "unmask.delta",
     "glue.agc", "glue.agcLock", "phase.agc", "phase.agcLock", "unmask.agc", "unmask.agcLock",
@@ -13,7 +13,7 @@ constexpr std::array<const char*, 79> ids{
     "glue.timing","glue.attackMs","glue.releaseMs","glue.attackNote","glue.releaseNote",
     "unmask.timing","unmask.attackNote","unmask.releaseNote","view.range","view.hold",
     "view.spectrum","view.minHz","view.maxHz","unmask.attenuation","unmask.controlDb","unmask.stereoMode","unmask.focusMinHz","unmask.focusMaxHz","kickEq.on","kickEq.frequency","kickEq.cut","subMono.on","subMono.hz","duck.on","duck.amount","duck.attack","duck.release","duck.timing","duck.releaseNote","tube.oversampling","duck.multiband","duck.body","duck.punch","duck.click","phase.angle","duck.lowHz","balance.trim","balance.lowHz","balance.splitHz","balance.highHz","unmask.kickReferenceHz",
-    "duck.peak","duck.peakCeiling","duck.peakAttack","duck.peakRelease"};
+    "duck.peak","duck.peakCeiling","duck.peakAttack","duck.peakRelease","unmask.bands"};
 }
 
 BassDeamonProcessor::BassDeamonProcessor()
@@ -128,6 +128,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout BassDeamonProcessor::layout(
     continuous("duck.peakCeiling", "Peak Duck ceiling (dBFS)", -36, 0, float(bassdeamon::defaultPeakDuckCeilingDb));
     continuous("duck.peakAttack", "Peak Duck attack (ms)", 0, 20, 0, .01f);
     continuous("duck.peakRelease", "Peak Duck release (ms)", 0, 350, 0, .01f);
+    choice("unmask.bands", "UNMASK simultaneous bands", {"1","2","3","4"}, 1);
     return p;
 }
 
@@ -176,7 +177,8 @@ bassdeamon::Settings BassDeamonProcessor::readSettings(bool proposal) const noex
     s.unmaskFrequency = value(21); s.unmaskWidth = value(22);
     s.unmaskAttackMs = value(23); s.unmaskReleaseMs = value(24);
     s.unmaskMaxCutDb = 3 * (1 + std::clamp(static_cast<int>(value(25)), 0, 3));
-    s.unmaskAttenuationDb=value(47);s.unmaskDirect=value(48)>.5f;
+    s.unmaskAttenuationDb=value(47);s.unmaskDirect=true;
+    s.unmaskBandLimit=1+int(value(79));
     s.unmaskStereoMode = static_cast<bassdeamon::UnmaskStereoMode>(std::clamp(int(value(49)),0,2));
     s.unmaskFocusMinHz = value(50);
     s.unmaskFocusMaxHz = value(51);
@@ -673,7 +675,7 @@ void BassDeamonProcessor::applyAutoMix() {
 }
 
 void BassDeamonProcessor::getStateInformation(juce::MemoryBlock& dest) {
-    auto state = parameters.copyState(); state.setProperty("schemaVersion", 12, nullptr);
+    auto state = parameters.copyState(); state.setProperty("schemaVersion", 13, nullptr);
     state.setProperty("phaseReferenceHz",phaseReferenceHz.load(),nullptr);
     state.setProperty("phaseProcessingReferenceHz",phaseProcessingReferenceHz.load(),nullptr);
     state.setProperty("phaseReferenceAutomatic",phaseReferenceAutomatic.load(),nullptr);
@@ -692,7 +694,7 @@ void BassDeamonProcessor::getStateInformation(juce::MemoryBlock& dest) {
 void BassDeamonProcessor::setStateInformation(const void* data, int bytes) {
     cancelAutoMix();
     if (auto xml = getXmlFromBinary(data, bytes)) {
-        if (xml->hasTagName(parameters.state.getType()) && xml->getIntAttribute("schemaVersion", 1) <= 12) {
+        if (xml->hasTagName(parameters.state.getType()) && xml->getIntAttribute("schemaVersion", 1) <= 13) {
             invalidatePhaseCheck();
             discardPhaseLearn();
             discardKickEqLearn();
@@ -762,6 +764,16 @@ void BassDeamonProcessor::setStateInformation(const void* data, int bytes) {
             }
             if(xml->getIntAttribute("schemaVersion",1)<12)
                 for(size_t i=70;i<ids.size();++i){auto* p=parameters.getParameter(ids[i]);p->setValueNotifyingHost(p->getDefaultValue());}
+            if (xml->getIntAttribute("schemaVersion", 1) < 13) {
+                auto* bands = parameters.getParameter("unmask.bands");
+                bands->setValueNotifyingHost(bands->getDefaultValue());
+                if (parameters.getRawParameterValue("unmask.controlDb")->load() < .5f) {
+                    const float depth = parameters.getRawParameterValue("unmask.amount")->load();
+                    const float budget = 3.f * (1.f + parameters.getRawParameterValue("unmask.maxCut")->load());
+                    auto* attenuation = parameters.getParameter("unmask.attenuation");
+                    attenuation->setValueNotifyingHost(attenuation->convertTo0to1(depth * budget));
+                }
+            }
             constexpr std::array<double,6> previousRates{30,15,8,4,2,1};
             const auto oldRate = size_t(std::clamp(xml->getIntAttribute("visualAnalyzerRate",2),0,5));
             const double reference=xml->getDoubleAttribute("phaseReferenceHz",60.);
@@ -818,9 +830,9 @@ void BassDeamonProcessor::loadStartingPoint(int preset) {
         auto* p = parameters.getParameter(id);
         p->beginChangeGesture(); p->setValueNotifyingHost(p->convertTo0to1(value)); p->endChangeGesture();
     };
-    if (preset == 1) { set("unmask.attenuation",3.5f);set("glue.amount", 0.45f); set("unmask.amount", 0.3f); set("unmask.width", 0.7f); set("unmask.release", 180); }
-    if (preset == 2) { set("unmask.attenuation",12);set("glue.amount", 0.25f); set("unmask.amount", 0.65f); set("unmask.attack", 3); set("unmask.release", 90); set("unmask.maxCut", 3); }
-    if (preset == 3) { set("unmask.attenuation",6);set("glue.amount", 0.2f); set("unmask.amount", 0.35f); set("unmask.track", 0); set("unmask.frequency", 48); set("unmask.width", 0.35f); set("unmask.release", 220); }
+    if (preset == 1) { set("unmask.attenuation",3.5f);set("glue.amount", 0.45f); set("unmask.width", 0.7f); set("unmask.release", 180); }
+    if (preset == 2) { set("unmask.attenuation",12);set("glue.amount", 0.25f); set("unmask.attack", 3); set("unmask.release", 90); }
+    if (preset == 3) { set("unmask.attenuation",6);set("glue.amount", 0.2f); set("unmask.track", 0); set("unmask.frequency", 48); set("unmask.width", 0.35f); set("unmask.release", 220); }
     const bassdeamon::Engine::RuntimeState initial{-24, 2, 20, 180, 0, 0, 0, 75,0};
     for (size_t i = 0; i < initial.size(); ++i) restoredRuntime[i].store(static_cast<float>(initial[i]));
     restoreRequested.store(true);

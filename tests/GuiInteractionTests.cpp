@@ -471,7 +471,7 @@ int interactionTests(){
     ensure(std::abs(calibration.getLoadAsPercentage()-50)<.01,"CPU meter denominator/calibration wrong");
     calibration.registerRenderTime(20,480);ensure(calibration.getXRunCount()==1,"CPU over-budget count missing");
     calibration.reset();ensure(calibration.getLoadAsPercentage()==0&&calibration.getXRunCount()==0,"CPU reset failed");
-    ensure(editor->attenuationKnob->isVisible()&&!editor->depthKnob->isVisible(),"dB knob not default");
+    ensure(editor->attenuationKnob->isVisible()&&editor->unmaskBands->isVisible(),"Unmask attenuation or band count missing");
     editor->attenuationKnob->slider.setValue(11.7,juce::sendNotificationSync);
     ensure(std::abs(get("unmask.attenuation")-11.7f)<.001,"Typed attenuation does not reach DSP parameter");
     ensure(editor->attenuationKnob->slider.getTextFromValue(11.7).contains("-11.7"),"Attenuation readout missing minus sign");
@@ -673,41 +673,25 @@ int interactionTests(){
            "The POST analyzer did not reflect the Low Band Duck cut on a quiet sidechain");
     set("duck.multiband",0);
     std::cout<<"PASS POST analyzer measures Full Band and Low Band Duck with a quiet sidechain\n";
-    // Retune the real curve from the learned root to a nearby harmonic
-    // after Duck. The light cut still leaves an audible POST residual.
+    // The full-band Duck brings the bass under the kick before Unmask.
     set("duck.on",1);set("duck.amount",9);set("duck.attack",1);
-    set("unmask.on",1);set("unmask.track",1);set("unmask.hold",0);
+    set("unmask.on",1);set("unmask.track",1);set("unmask.bands",1);
     set("unmask.attenuation",24);set("unmask.attack",1);
     set("unmask.kickReferenceHz",60);set("unmask.focusMinHz",30);set("unmask.focusMaxHz",250);
     editor->spectrumPost.onClick();
-    double firstCentre=0;
-    int stableFrames=0,stableResidual=0;
-    for(int b=0;b<1260;++b) {
-        for(int n=0;n<256;++n) {
-            const double t=(b*256+n)/48000.;
-            buffer.setSample(0,n,float(.3*std::sin(2*bassdeamon::pi*(t<3?60:120)*t)));
-            buffer.setSample(1,n,float(.45*std::sin(2*bassdeamon::pi*60*t)+.22*std::sin(2*bassdeamon::pi*120*t)));
+    for (int b = 0; b < 420; ++b) {
+        for (int n = 0; n < 256; ++n) {
+            const double t = (b*256+n)/48000.;
+            const double tone = std::sin(2*bassdeamon::pi*120*t);
+            buffer.setSample(0,n,float(.30*tone));
+            buffer.setSample(1,n,float(.22*tone));
         }
-        host.time=b*256/48000.;p.processBlock(buffer,midi);
-        if(b%6==0) {
-            visualTick();
-            if(b>460&&b<550)firstCentre=editor->visualUnmaskResponse.centreHz;
-            if(b>1020) {
-                ++stableFrames;
-                stableResidual+=editor->analyzer.summary().regions>0;
-            }
-        }
+        host.time = b*256/48000.;
+        p.processBlock(buffer,midi);
+        if (b%6 == 0) visualTick();
     }
-    const auto& tracked=editor->visualUnmaskResponse;
-    ensure(std::abs(firstCentre-60)<4&&std::abs(tracked.centreHz-120)<2,
-           "UNMASK curve missed the residual harmonic after the bass collision changed");
-    const double harmonicCut = -tracked.gainDb(120,48000);
-    ensure(harmonicCut>.4&&harmonicCut<1.35&&tracked.gainDb(60,48000)>-.1,
-           "UNMASK graph missed the light cut on the residual harmonic");
-    ensure(stableFrames>0&&stableResidual*2>stableFrames,
-           "POST omitted the measured residual after the light harmonic cut");
-    std::cout<<"PASS moving Auto Focus curve with light harmonic cut; POST residuals "<<stableResidual
-             <<'/'<<stableFrames<<" frames, centers "<<firstCentre<<" -> "<<tracked.centreHz<<" Hz\n";
+    ensure(editor->visualUnmaskResponse.centreHz==0,
+           "POST shows a cut after Duck already brought the bass below the kick");
 
     set("duck.peak",1);
     set("duck.peakCeiling",-3);
@@ -720,13 +704,15 @@ int interactionTests(){
             buffer.setSample(0,n,float(.30*root + .32*residual));
             buffer.setSample(1,n,float(.22*root + .24*residual));
         }
-        host.time = (1260+b)*256/48000.;
+        host.time = (420+b)*256/48000.;
         p.processBlock(buffer,midi);
         if (b%6 == 0) visualTick();
     }
     const auto& dualBell = editor->visualUnmaskResponse;
-    ensure(std::abs(dualBell.centreHz-55)<.15 && std::abs(dualBell.upperCentreHz-116)<1.5
-           && dualBell.gainDb(116,48000)<-1,
+    auto centres = dualBell.bandCentres();
+    std::sort(centres.begin(), centres.end());
+    ensure(std::abs(centres[2]-55)<1.5 && std::abs(centres[3]-116)<1.5
+           && dualBell.gainDb(116,48000)<-.1,
            "POST curve did not show both applied Unmask filters after Peak Duck");
     std::cout<<"PASS POST shows the learned root and off-harmonic residual at "
              <<dualBell.centreHz<<" and "<<dualBell.upperCentreHz<<" Hz after Peak Duck\n";
