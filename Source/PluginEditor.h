@@ -2,6 +2,7 @@
 #include "PluginProcessor.h"
 #include "ConsoleSkin.h"
 #include "SpectrumDisplay.h"
+#include "UnmaskDisplay.h"
 #include <mutex>
 #include <thread>
 

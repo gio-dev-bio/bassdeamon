@@ -1,4 +1,5 @@
 #include "SpectrumDisplay.h"
+#include "UnmaskDisplay.h"
 #include "Dsp.h"
 #include <iostream>
 #include <memory>

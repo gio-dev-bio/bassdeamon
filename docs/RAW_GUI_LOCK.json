@@ -6,11 +6,12 @@
   "sha256": {
     "Source/ConsoleSkin.h": "322a9b2be7a365950ff7227fcc56ea2863d9a3dd7b0a176c20456111e8043020",
     "Source/PluginEditor.cpp": "d9dd34af43d95b2cab16946ad51d2a50fe45a270f5e373059d0a5dfad15c986b",
-    "Source/PluginEditor.h": "065a20fbc01b0afe7dff1c1d4ef4ace9930cb960f0b39410d37a638ed202c90e",
-    "Source/SpectrumDisplay.h": "011e93ca3017760134e1635b94ae9d6d2dbd07acf342eadbc6e372f6ecfe68e5",
+    "Source/PluginEditor.h": "f0eee5035bb0df771981554a145282efe3e20fdcd06d38e735c47d678040f743",
+    "Source/SpectrumDisplay.h": "0a97be0482d9764d90a56bb96c5e2b90b0d618dc1c23c6115e159254a51fdb22",
     "Assets/RawSteel.png": "edcfca1f15630e0c6d89c32cb925ad28bb17dcb1fcd0c8921223a0023342999c",
     "Assets/RawKnob.png": "440d692401b710409159b27f0d818654682a7206eef88a6f5b94cecafdaad33a",
     "Assets/BassDeamonWordmark.png": "1b3748bbbdd2aaca7965da37e8635cf6eb659cab9b65d4d35f68bbea9f72effa",
-    "tests/GuiCapture.cpp": "a9d1441652657953df1159fbe96358046ec94ec3a5065f78e03db1ae7aa2a426"
+    "tests/GuiCapture.cpp": "a9d1441652657953df1159fbe96358046ec94ec3a5065f78e03db1ae7aa2a426",
+    "Source/UnmaskDisplay.h": "d865eb9e601b3528461ca6894c75541f86dc0be75d4e163dfe1cdfff52039967"
   }
 }
