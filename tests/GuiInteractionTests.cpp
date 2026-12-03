@@ -618,19 +618,19 @@ int interactionTests(){
         <<" shown score="<<editor->spectrumDisplay.maskPost[overlapBin]<<'\n';
     ensure(editor->visualPre[overlapBin]>-12&&editor->spectrumDisplay.maskPost[overlapBin]<.12f,"Slow POST display ignores actual 20 dB reduction");
     editor->spectrumPost.onClick();ensure(redInSpectrum()==0,"POST still paints red after real 20 dB cut");
-    ensure(std::abs(editor->visualUnmaskResponse.gainDb(75,48000)+20)<.2,
+    ensure(std::abs(editor->unmaskDisplay.shown.gainDb(75,48000)+20)<.2,
            "POST response snapshot did not receive the applied 20 dB filter");
-    ensure(!editor->visualUnmaskPath.isEmpty(),"POST does not paint the live UNMASK curve");
+    ensure(!editor->unmaskPaths[0].isEmpty(),"POST does not paint the live UNMASK curve");
     editor->spectrumPre.onClick();ensure(redInSpectrum()==0,"PRE still reports a resolved collision");
     editor->spectrumHold.setToggleState(true,juce::dontSendNotification);
     set("unmask.on",0);
     for(int b=0;b<40;++b){buffer.clear();p.processBlock(buffer,midi);visualTick();}
-    ensure(std::abs(editor->visualUnmaskResponse.gainDb(75,48000)+20)<.2,
+    ensure(std::abs(editor->unmaskDisplay.shown.gainDb(75,48000)+20)<.2,
            "HOLD did not freeze the UNMASK response");
     editor->spectrumHold.setToggleState(false,juce::dontSendNotification);
     editor->spectrumHold.onClick();
     for(int b=0;b<30;++b){buffer.clear();p.processBlock(buffer,midi);visualTick();}
-    ensure(std::abs(editor->visualUnmaskResponse.gainDb(75,48000))<.05,
+    ensure(std::abs(editor->unmaskDisplay.shown.gainDb(75,48000))<.05,
            "Live response did not clear after disabling UNMASK");
     // A fixed PRE overlap disappears from the POST readout when Duck alone
     // clears it. Dry audition of the same signals cannot resurrect the marker.
@@ -690,7 +690,7 @@ int interactionTests(){
         p.processBlock(buffer,midi);
         if (b%6 == 0) visualTick();
     }
-    ensure(editor->visualUnmaskResponse.centreHz==0,
+    ensure(editor->unmaskDisplay.shown.centreHz==0,
            "POST shows a cut after Duck already brought the bass below the kick");
 
     set("duck.peak",1);
@@ -708,7 +708,7 @@ int interactionTests(){
         p.processBlock(buffer,midi);
         if (b%6 == 0) visualTick();
     }
-    const auto& dualBell = editor->visualUnmaskResponse;
+    const auto& dualBell = editor->unmaskDisplay.shown;
     auto centres = dualBell.bandCentres();
     std::sort(centres.begin(), centres.end());
     ensure(std::abs(centres[2]-55)<1.5 && std::abs(centres[3]-116)<1.5

@@ -518,6 +518,45 @@ int main() {
             std::cout << "PASS adjustable 1–4 bands / visual centres match rendered cuts / threshold after Duck\n";
         }
 
+        {
+            constexpr int sr = 48000;
+            constexpr double centre = 97, probe = 111;
+            Signal bass(sr * 3), kick(sr * 3);
+            for (size_t n = 0; n < bass.size(); ++n) {
+                const double shared = std::sin(2*pi*centre*n/sr);
+                bass[n] = float(.3*shared + .01*std::sin(2*pi*probe*n/sr));
+                kick[n] = float(.035*shared);
+            }
+            Settings settings = bypass();
+            settings.unmask = settings.unmaskDirect = true;
+            settings.unmaskBandLimit = 1;
+            double narrowProbe = 0;
+            for (const double width : {0., 1.}) {
+                settings.unmaskWidth = width;
+                for (const double depth : {3., 12.}) {
+                    settings.unmaskAttenuationDb = depth;
+                    Engine engine;
+                    engine.prepare(sr);
+                    auto wet = bass;
+                    render(engine, wet, &kick, settings, 127);
+                    const auto response = engine.unmaskResponse(settings, 1);
+                    require(std::abs(response.centreHz-centre)<1., "Width moved the centre of the filter");
+                    const auto measured = [&](double hz) {
+                        return db(projection(wet,hz,2*sr,sr)/projection(bass,hz,2*sr,sr));
+                    };
+                    require(std::abs(measured(centre)+depth)<.18, "Isolated cut did not reach the selected depth");
+                    for (const double hz : {centre, probe})
+                        require(std::abs(measured(hz)-response.bandGainDb(0,hz,sr))<.25,
+                                "Individual Unmask curve disagrees with rendered audio");
+                    if (depth == 12) {
+                        if (width == 0) narrowProbe = measured(probe);
+                        else require(measured(probe)<narrowProbe-3., "Width has little effect on the audible bell");
+                    }
+                }
+            }
+            std::cout << "PASS Unmask Width and 3/12 dB settings agree with rendered individual filters\n";
+        }
+
         std::cout << "PASS Unmask exact fundamental / light and severe harmonic overlap / post-Duck overlap\n";
 
         for (double sr : {44100., 48000., 96000.}) {

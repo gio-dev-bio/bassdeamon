@@ -203,7 +203,7 @@ int captureGui(const juce::File& output){
         p.processBlock(buffer,midi);
         if (block%6==0) visualTick();
     }
-    const auto centres=gui->visualUnmaskResponse.bandCentres();
+    const auto centres=gui->unmaskDisplay.shown.bandCentres();
     if (std::count_if(centres.begin(),centres.end(),[](double hz){return hz>0;})!=4 ||
         !gui->unmaskBands->isVisible()) {
         std::cerr<<"The RAW POST capture is missing active Unmask bands or the selector" << '\n';
@@ -327,7 +327,7 @@ int captureLoopGui(const juce::File& bassFile, const juce::File& kickFile, const
         if(block%3!=0)continue;
         clock+=3000.0*256/sampleRate;
         editor->refreshVisuals(clock);
-        const auto& response=editor->visualUnmaskResponse;
+        const auto& response=editor->unmaskDisplay.shown;
         const double cut=response.gainDb(response.centreHz,sampleRate);
         if(cut<strongest) {
             strongest=cut;

@@ -126,6 +126,29 @@ int main(){try{
         require(std::abs(peak.centreHz - frequency) < .01 && peak.gainDb(frequency, rate) < -23.9,
                 "A focus change replaced a stronger display snapshot");
     }
+    {
+        UnmaskResponse twoBands;
+        twoBands.centres = {60, 72};
+        twoBands.centreHz = 60;
+        twoBands.wet = 1;
+        twoBands.activity = 6;
+        for (size_t band=0; band<2; ++band)
+            twoBands.distributed[band].peak(twoBands.centres[band],2.,-6.,48000.);
+        require(std::abs(twoBands.bandGainDb(0,60,48000)+6.)<1e-8 && twoBands.gainDb(60,48000)<-9.,
+                "A band readout included the dip from a neighbouring filter");
+
+        UnmaskDisplay display;
+        require(display.update(twoBands,0,60) && display.shown.centreHz==60, "Missing first Unmask cut");
+        UnmaskResponse second = twoBands;
+        second.centreHz = 85;
+        second.activity = 3;
+        require(!display.update(second,.07,60) && !display.update({},.23,60) && display.shown.centreHz==60,
+                "Unmask changed inside the 250 ms display interval");
+        require(display.update({},.25,60) && display.shown.centreHz==85,
+                "Faster spectrum refresh erased a short Unmask event");
+        require(display.update({},.50,60) && display.shown.activity==0,
+                "Unmask retained an expired peak");
+    }
     // Knob says 12 dB, final trim restores all 12 dB: POST must still flag.
     {
         Engine e;e.prepare(48000);Settings s;s.glue=s.phase=false;s.unmaskDirect=true;s.unmaskAttenuationDb=12;s.outputDb=12;s.unmaskTrack=false;s.unmaskFrequency=75;s.unmaskAttackMs=1;

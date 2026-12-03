@@ -242,6 +242,14 @@ struct UnmaskResponse {
             *this = candidate;
     }
 
+    double bandGainDb(size_t band, double frequency, double sampleRate) const noexcept {
+        if (wet <= 1e-5 || band >= maxUnmaskBands) return 0;
+        const double angle = 2 * pi * frequency / sampleRate;
+        const std::complex<double> z{std::cos(angle), -std::sin(angle)};
+        const auto& filter = centres[0] > 0 ? distributed[band] : band == 0 ? bell : upperBell;
+        return db(std::abs(1.0 + wet * (filter.transfer(z) - 1.0)));
+    }
+
     double gainDb(double frequency, double sampleRate) const noexcept {
         if (wet <= 1e-5) return 0;
         const double angle = 2 * pi * frequency / sampleRate;
@@ -598,7 +606,9 @@ public:
         }
         const double width = std::clamp(s.unmaskWidth, 0.0, 1.0);
         const double filterQTarget = 3.5 - 2.6 * width;
-        const double directQTarget = s.unmaskTrack ? 8 - 2.5 * width : filterQTarget;
+        // Give adaptive bells a useful width range while preserving Q at the 55% default.
+        const double directQTarget = adaptive ? 12.125 - 10 * width
+                                   : s.unmaskTrack ? 8 - 2.5 * width : filterQTarget;
         if (!smoothed) {
             midMix.reset(midTarget);
             sideMix.reset(sideTarget);
