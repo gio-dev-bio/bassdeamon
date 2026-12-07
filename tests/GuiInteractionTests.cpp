@@ -33,12 +33,28 @@ int interactionTests(){
             auto* parameter=processor->parameters.getParameter(id);
             parameter->setValueNotifyingHost(parameter->convertTo0to1(value));
         };
-        set("glue.on",0);set("unmask.on",0);set("duck.on",1);set("duck.attack",0);set("duck.release",20);
+        set("glue.on",0);set("unmask.on",0);
         processor->prepareToPlay(rate,block);
         std::unique_ptr<BassDeamonEditor> gui(static_cast<BassDeamonEditor*>(processor->createEditor()));
         gui->stopTimer();
         juce::AudioBuffer<float> buffer(2,block);
         juce::MidiBuffer midi;
+        auto& state=processor->parameters;
+        ensure(state.getRawParameterValue("duck.peak")->load()==1 &&
+               state.getRawParameterValue("duck.on")->load()==0 &&
+               state.getRawParameterValue("duck.peakAttack")->load()==0 &&
+               state.getRawParameterValue("duck.peakRelease")->load()==5 &&
+               std::abs(state.getRawParameterValue("duck.peakCeiling")->load()+6)<.001f &&
+               gui->control("duck.peakCeiling")->isVisible(),
+               "A fresh instance must show the default Peak Duck controls with Duck off");
+        for (int n=0;n<block;++n) {buffer.setSample(0,n,.25f);buffer.setSample(1,n,.85f);}
+        processor->processBlock(buffer,midi);
+        for (int n=0;n<block;++n)
+            ensure(buffer.getSample(0,n)==.25f,"A fresh instance applied Peak Duck before activation");
+        std::cout<<"PASS new instance defaults to Peak Duck with Duck off and passes audio unchanged\n";
+        set("duck.peak",0);set("duck.on",1);set("duck.attack",0);set("duck.release",20);
+        processor->prepareToPlay(rate,block);
+        gui->refreshDisplayPage();
         const auto hit=[&](float depth,double now) {
             set("duck.amount",depth);
             buffer.clear();
@@ -184,6 +200,11 @@ int interactionTests(){
                std::abs(processor->parameters.getRawParameterValue("duck.peakRelease")->load()-16)<.001f &&
                std::abs(processor->parameters.getRawParameterValue("duck.peakCeiling")->load()+12)<.001f,
                "Peak Duck state did not round trip");
+        processor->setStateInformation(originalState.getData(),int(originalState.getSize()));
+        ensure(state.getRawParameterValue("duck.peak")->load()==0 &&
+               state.getRawParameterValue("duck.on")->load()==1 &&
+               state.getRawParameterValue("duck.multiband")->load()==1,
+               "An explicitly selected Classic Low Band preset was not retained");
         std::cout<<"PASS Peak Duck editor, real headroom and gain meter, and backward-compatible state\n";
     }
     {
@@ -290,7 +311,7 @@ int interactionTests(){
         gui->scopeCompareButton.onClick();
         ensure(tracePixels()[2]==0,"Phase Check Compare PRE did not hide the input again");
         set("phase.on",0);
-        set("duck.on",1);set("duck.amount",10);set("duck.attack",0);set("unmask.on",1);
+        set("duck.peak",0);set("duck.on",1);set("duck.amount",10);set("duck.attack",0);set("unmask.on",1);
         const auto sweptSettings=processor->parameters.copyState().toXmlString();
         play(true);
         ensure(gui->phaseCheckIsCurrent(gui->visibleScope.phaseCheck) &&
@@ -435,6 +456,8 @@ int interactionTests(){
     ensure(inColumn(*editor->control("glue.amount"),24)&&
            inColumn(*editor->control("duck.amount"),413)&&
            inColumn(*editor->attenuationKnob,802),"Expected GLUE / DUCK / UNMASK");
+    set("duck.peak",0);
+    editor->refreshDisplayPage();
     editor->duckAdvanced.onClick();
     ensure(editor->control("duck.release")->isVisible()&&
            inColumn(*editor->control("duck.release"),413),"Advanced DUCK escaped the middle column");

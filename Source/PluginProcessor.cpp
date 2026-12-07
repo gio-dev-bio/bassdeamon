@@ -124,7 +124,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout BassDeamonProcessor::layout(
     continuous("balance.lowHz","Balance low edge (Hz)",20,100,30);
     continuous("balance.splitHz","Balance split (Hz)",40,150,70);
     continuous("balance.highHz","Balance high edge (Hz)",80,300,150);
-    boolean("duck.peak", "Peak Duck", false);
+    boolean("duck.peak", "Peak Duck", true);
     continuous("duck.peakCeiling", "Peak Duck ceiling (dBFS)", -36, 0, float(bassdeamon::defaultPeakDuckCeilingDb));
     continuous("duck.peakAttack", "Peak Duck attack (ms)", 0, 20, float(bassdeamon::defaultPeakDuckAttackMs), .01f);
     continuous("duck.peakRelease", "Peak Duck release (ms)", 0, 350, float(bassdeamon::defaultPeakDuckReleaseMs), .01f);
@@ -736,14 +736,16 @@ void BassDeamonProcessor::setStateInformation(const void* data, int bytes) {
                     param->setValueNotifyingHost(param->getDefaultValue());
                 }
             const auto incoming = juce::ValueTree::fromXml(*xml);
-            for (const auto* id : {"duck.peak","duck.peakCeiling","duck.peakAttack","duck.peakRelease"}) {
+            const bool savedPeakMode=incoming.getChildWithProperty("id","duck.peak").isValid();
+            if (!savedPeakMode)
+                parameters.getParameter("duck.peak")->setValueNotifyingHost(0);
+            for (const auto* id : {"duck.peakCeiling","duck.peakAttack","duck.peakRelease"}) {
                 if (incoming.getChildWithProperty("id",id).isValid()) continue;
                 auto* parameter=parameters.getParameter(id);
                 parameter->setValueNotifyingHost(parameter->getDefaultValue());
             }
             // Preserve instantaneous recovery for presets from before Peak Duck had timing controls.
-            if (incoming.getChildWithProperty("id","duck.peak").isValid()
-                && !incoming.getChildWithProperty("id","duck.peakRelease").isValid())
+            if (savedPeakMode && !incoming.getChildWithProperty("id","duck.peakRelease").isValid())
                 parameters.getParameter("duck.peakRelease")->setValueNotifyingHost(0);
             for (int i = 0; i < incoming.getNumChildren(); ++i) {
                 const auto child = incoming.getChild(i);

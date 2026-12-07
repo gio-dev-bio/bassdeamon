@@ -22,6 +22,7 @@ int pluginSignalTests(const std::string& path) {
         if (!p.setBusesLayout(layout)) throw std::runtime_error("Stereo sidechain layout rejected");
         parameter(p, "glue.on", 0);
         parameter(p, "unmask.on", 0);
+        parameter(p, "duck.peak", 0);
         parameter(p, "duck.on", 1);
         parameter(p, "duck.attack", 0);
         parameter(p, "duck.amount", 24);

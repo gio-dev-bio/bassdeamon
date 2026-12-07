@@ -37,6 +37,24 @@ int main() {
         const std::string_view id=change.parameter;
         return id=="duck.body" || id=="duck.punch" || id=="duck.click";
     }), "Auto Mix proposed inactive legacy Duck coefficients for Low Band");
+    {
+        auto peak = settings;
+        peak.duckPeak = true;
+        const auto peakProposal = analyzeAutoMix(audio,sr,120,2,peak);
+        const auto enablesDuck = [](const auto& mix) {
+            return std::any_of(mix.changes.begin(),mix.changes.end(),[](const auto& change) {
+                return std::string_view(change.parameter)=="duck.on" && change.value==1;
+            });
+        };
+        require(enablesDuck(peakProposal), "Auto Mix could not activate the selected Peak Duck");
+        require(std::none_of(peakProposal.changes.begin(),peakProposal.changes.end(),[](const auto& change) {
+            const std::string_view id=change.parameter;
+            return id.substr(0,5)=="duck." && id!="duck.on";
+        }), "Auto Mix replaced existing Peak Duck mode or timings");
+        peak.duck = true;
+        require(!enablesDuck(analyzeAutoMix(audio,sr,120,2,peak)), "Auto Mix reapplied an active Peak Duck");
+        std::cout<<"PASS Auto Mix can enable the selected Peak Duck while keeping its settings\n";
+    }
     const double slowRelease = analyzeDynamics(audio,sr).duck.releaseMs;
     auto fastNotes=audio;
     for (size_t n=0; n<fastNotes.size(); ++n) {
