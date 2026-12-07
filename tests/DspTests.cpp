@@ -557,6 +557,40 @@ int main() {
             std::cout << "PASS Unmask Width and 3/12 dB settings agree with rendered individual filters\n";
         }
 
+        // A wide bell changes neighbouring bands too, so both visible
+        // individual cuts may be 6 dB while the measured total is deeper.
+        {
+            constexpr int sr = 44100;
+            constexpr std::array<double,2> tones{75,90};
+            Signal bass(sr*3), kick(sr*3);
+            for (size_t n=0; n<bass.size(); ++n) {
+                const double pair = std::sin(2*pi*tones[0]*n/sr) + std::sin(2*pi*tones[1]*n/sr);
+                bass[n]=float(.21*pair);
+                kick[n]=float(.09*pair);
+            }
+            Settings settings=bypass();
+            settings.unmask=settings.unmaskDirect=true;
+            settings.unmaskBandLimit=2;
+            settings.unmaskAttenuationDb=6.;
+            settings.unmaskWidth=1.;
+            Engine engine;
+            engine.prepare(sr);
+            auto wet=bass;
+            render(engine,wet,&kick,settings,127);
+            const auto response=engine.unmaskResponse(settings,1);
+            for (size_t band=0; band<tones.size(); ++band) {
+                const double hz=response.centres[band];
+                require(hz>0 && std::abs(response.bandGainDb(band,hz,sr)+6.)<.6,
+                        "Individual wide Unmask band exceeds its ceiling or is missing");
+            }
+            for (const double hz : tones) {
+                const double measured=db(projection(wet,hz,2*sr,sr)/projection(bass,hz,2*sr,sr));
+                require(measured<-8. && std::abs(measured-response.gainDb(hz,sr))<.35,
+                        "Combined overlapping Unmask curves disagree with rendered audio");
+                std::cout << "Unmask wide two-band total " << hz << " Hz: " << measured << " dB\n";
+            }
+        }
+
         std::cout << "PASS Unmask exact fundamental / light and severe harmonic overlap / post-Duck overlap\n";
 
         for (double sr : {44100., 48000., 96000.}) {

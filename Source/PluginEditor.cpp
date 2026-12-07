@@ -248,7 +248,7 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     face.addAndMakeVisible(spectrumPre);
     face.addAndMakeVisible(spectrumPost);
     spectrumPre.setTooltip("Show the input spectrum of bass and sidechain kick.");
-    spectrumPost.setTooltip("Show the processed bass and sidechain above. The separate dB graph shows each applied Unmask filter before Auto Gain, with peaks readable at up to 4 updates per second.");
+    spectrumPost.setTooltip("Show the processed bass and sidechain above. The lower graph shows the strongest Unmask snapshot before Auto Gain. Thin lines show individual filters and the brighter line shows their combined cut.");
     const auto selectSpectrum=[this](int mode){
         // Local display state only. No host gesture, APVTS/audio parameter or
         // DSP state change, and no synchronous FFT when switching pictures.
@@ -435,7 +435,7 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     face.addAndMakeVisible(phaseScopeButton);
     addSwitch("duck.on","OFF",{160,1289,62,27},"Duck the full bass signal from the existing kick sidechain.");
     addKnob("duck.amount","AMOUNT"," dB",false,{},"Maximum Duck attenuation.");
-    addSwitch("duck.peak","PEAK DUCK",{},"Reserve headroom for each kick sample with linked full-band bass gain.");
+    addSwitch("duck.peak","PEAK DUCK",{},"Ring Modulation Sidechain. Reserve headroom for each kick sample with linked full-band bass gain.");
     addKnob("duck.peakCeiling","CEILING"," dBFS",false,{},
         "Combined peak target at the Duck stage. At 0 ms attack, Duck makes the available room for each kick sample.");
     addKnob("duck.peakAttack","ATTACK"," ms",false,{},
@@ -994,6 +994,8 @@ void BassDeamonEditor::paintConsole(juce::Graphics& g) {
     } else if (processor.parameters.getRawParameterValue("unmask.track")->load()>.5f) {
         console::text(g,"BANDS",{955,512,54,22},12,console::muted);
     }
+    if (peakDuck)
+        console::text(g,"RING MODULATION SIDECHAIN",{432,733,337,23},14,console::amber,juce::Justification::centred);
     console::text(g,"ATTACK",{655,timingAttackY-19,100,19},12,console::muted);
     console::text(g,"RELEASE",{655,timingReleaseY-19,100,19},12,console::muted);
     if (!peakDuck && showDuckAdvanced) {
@@ -1041,7 +1043,10 @@ void BassDeamonEditor::paintSpectrum(juce::Graphics& g) {
     legend(post?"BASS POST":"BASS PRE",88,bassBlue);
     legend("KICK",340,juce::Colour(skin.isRaw()?0xffffae12:0xffd59666));
     legend("KICK EQ",600,eqTrace,true);
-    if (post) legend("UNMASK PEAK CUT",860,unmaskTrace);
+    if (post) {
+        legend("UNMASK TOTAL",794,unmaskTrace);
+        legend("BANDS",1000,unmaskTrace.withAlpha(.66f));
+    }
     console::text(g,"RATE",{408,136,48,26},13,console::muted);
     console::text(g,"FROM",{799,136,48,26},13,console::muted);
     console::text(g,"TO",{995,136,25,26},13,console::muted);
@@ -1166,9 +1171,27 @@ int BassDeamonEditor::paintSpectrumPlot(juce::Graphics& g,juce::Rectangle<float>
                 maximumCut=std::max(maximumCut,-cuts[band]);
             }
         }
-        // Choose a scale from the requested ceiling. The graph stays on that
-        // scale between hits and accommodates a previous cut during release.
-        const double range=post && maximumCut<=6.01 ? 6. : post && maximumCut<=12.01 ? 12. : 24.;
+        const bool multipleCuts=std::count_if(cuts.begin(),cuts.end(),[](double db){return db<-.05;})>1;
+        if (post && (unmaskPathDirty || unmaskPathLimits!=limits)) {
+            unmaskTotalPath.clear();
+            unmaskTotalPeak=0;
+            if (multipleCuts) {
+                const int width=int(cutPlot.getWidth());
+                for (int i=0;i<=width;++i) {
+                    const double hz=20*std::expm1(start+span*i/width);
+                    const double cut=response.gainDb(hz,displaySampleRate);
+                    unmaskTotalPeak=std::max(unmaskTotalPeak,-cut);
+                    const float x=cutPlot.getX()+float(i);
+                    if (i==0) unmaskTotalPath.startNewSubPath(x,float(cut));
+                    else unmaskTotalPath.lineTo(x,float(cut));
+                }
+            }
+        }
+        // The per-band ceiling determines the usual scale. Expand it only
+        // when neighbouring filters combine to exceed that range.
+        maximumCut=std::max(maximumCut,post?unmaskTotalPeak:0.);
+        const double range=!post ? 24. : maximumCut<=6.01 ? 6. : maximumCut<=12.01 ? 12.
+                           : 12.*std::ceil((maximumCut-.01)/12.);
         const float top=cutPlot.getY()+5;
         const float depth=cutPlot.getHeight()-10;
         const auto gainY=[&](double change) {
@@ -1181,7 +1204,7 @@ int BassDeamonEditor::paintSpectrumPlot(juce::Graphics& g,juce::Rectangle<float>
         console::text(g,"dB",{post?27.f:plot.getRight()+2,post?top-7:173.f,25,15},11,
                       post?unmaskTrace:console::muted,juce::Justification::centred);
         for (int step=0; step<=4; ++step) {
-            const double level=-range*step/4;
+            const double level=step==0 ? 0. : -range*step/4;
             const float y=gainY(level);
             g.setColour(console::cream.withAlpha(step==0?.26f:.12f));
             g.drawHorizontalLine(juce::roundToInt(y),post?cutPlot.getX():cutPlot.getRight()-4,cutPlot.getRight()+3);
@@ -1240,12 +1263,18 @@ int BassDeamonEditor::paintSpectrumPlot(juce::Graphics& g,juce::Rectangle<float>
                         },int(plot.getWidth()),centres[band]);
                     }
                 }
+                if (multipleCuts) {
+                    g.setColour(unmaskTrace);
+                    const auto transform=juce::AffineTransform::scale(1.f,-depth/float(range)).translated(0,top);
+                    g.strokePath(unmaskTotalPath,juce::PathStrokeType(2.f),transform);
+                }
                 for (size_t band=0; band<centres.size(); ++band) {
                     if (unmaskPaths[band].isEmpty()) continue;
-                    g.setColour(unmaskTrace);
-                    g.strokePath(unmaskPaths[band],juce::PathStrokeType(1.7f));
+                    g.setColour(unmaskTrace.withAlpha(multipleCuts?.5f:1.f));
+                    g.strokePath(unmaskPaths[band],juce::PathStrokeType(1.4f));
                     if (centres[band] < minimum || centres[band] > maximum) continue;
                     const float x=fx(centres[band]), y=gainY(cuts[band]);
+                    g.setColour(unmaskTrace);
                     g.fillEllipse(x-3,y-3,6,6);
                 }
             }

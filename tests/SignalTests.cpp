@@ -30,6 +30,9 @@ void verifyPeakDuck() {
     settings.glue=settings.unmask=false;
     settings.duck=settings.duckPeak=true;
     settings.duckPeakCeilingDb=ceilingDb;
+    if (settings.duckPeakAttackMs!=0 || settings.duckPeakReleaseMs!=5)
+        throw std::runtime_error("Incorrect default Peak Duck timing");
+    settings.duckPeakReleaseMs=0;
     // The classic Duck controls are independent of the peak limit.
     settings.duckAmountDb=0;
     settings.duckMultiband=true;
@@ -82,7 +85,7 @@ void verifyPeakDuck() {
         Signal step{std::vector<float>(totalSamples,.25f),
                     std::vector<float>(totalSamples,-.125f),std::vector<float>(totalSamples)};
         std::fill_n(step.k.begin(),hitSamples,.75f);
-        for (const auto& [attackMs,releaseMs] : std::array<std::pair<double,double>,3>{{{4,0},{0,16},{4,16}}}) {
+        for (const auto& [attackMs,releaseMs] : std::array<std::pair<double,double>,4>{{{0,5},{4,0},{0,16},{4,16}}}) {
             settings.duckPeakAttackMs=attackMs;
             settings.duckPeakReleaseMs=releaseMs;
             const auto wet=process(step,&step.k,&step.k,2,31);

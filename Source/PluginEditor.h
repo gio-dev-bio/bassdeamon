@@ -97,7 +97,8 @@ private:
     bassdeamon::UnmaskDisplay unmaskDisplay;
     std::array<juce::Path, bassdeamon::maxUnmaskBands> unmaskPaths;
     std::array<double, 2> unmaskPathLimits{};
-    double unmaskPathDepth = 0;
+    juce::Path unmaskTotalPath;
+    double unmaskTotalPeak = 0, unmaskPathDepth = 0;
     bool unmaskPathDirty = true;
     bassdeamon::BeatScope visibleScope;
     juce::ComboBox scopeChannel;

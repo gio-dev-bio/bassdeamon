@@ -126,8 +126,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout BassDeamonProcessor::layout(
     continuous("balance.highHz","Balance high edge (Hz)",80,300,150);
     boolean("duck.peak", "Peak Duck", false);
     continuous("duck.peakCeiling", "Peak Duck ceiling (dBFS)", -36, 0, float(bassdeamon::defaultPeakDuckCeilingDb));
-    continuous("duck.peakAttack", "Peak Duck attack (ms)", 0, 20, 0, .01f);
-    continuous("duck.peakRelease", "Peak Duck release (ms)", 0, 350, 0, .01f);
+    continuous("duck.peakAttack", "Peak Duck attack (ms)", 0, 20, float(bassdeamon::defaultPeakDuckAttackMs), .01f);
+    continuous("duck.peakRelease", "Peak Duck release (ms)", 0, 350, float(bassdeamon::defaultPeakDuckReleaseMs), .01f);
     choice("unmask.bands", "UNMASK simultaneous bands", {"1","2","3","4"}, 1);
     return p;
 }
@@ -741,6 +741,10 @@ void BassDeamonProcessor::setStateInformation(const void* data, int bytes) {
                 auto* parameter=parameters.getParameter(id);
                 parameter->setValueNotifyingHost(parameter->getDefaultValue());
             }
+            // Preserve instantaneous recovery for presets from before Peak Duck had timing controls.
+            if (incoming.getChildWithProperty("id","duck.peak").isValid()
+                && !incoming.getChildWithProperty("id","duck.peakRelease").isValid())
+                parameters.getParameter("duck.peakRelease")->setValueNotifyingHost(0);
             for (int i = 0; i < incoming.getNumChildren(); ++i) {
                 const auto child = incoming.getChild(i);
                 if (auto* parameter = parameters.getParameter(child.getProperty("id").toString())) {

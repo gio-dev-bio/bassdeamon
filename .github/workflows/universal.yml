@@ -1,7 +1,7 @@
 name: BassDeamon macOS Universal
 on:
   push:
-    branches: ['build/bassdeamon-1.0.22-universal']
+    branches: ['build/bassdeamon-1.0.23-universal']
   workflow_dispatch:
 permissions:
   contents: read
@@ -39,6 +39,7 @@ jobs:
           build/plugin_tests_artefacts/Release/plugin_tests --capture "$PWD/gui-review/GUI-Classic.png"
           test -s gui-review/GUI-Raw.png
           test -s gui-review/GUI-Raw-Advanced.png
+          test -s gui-review/GUI-Raw-Peak-Duck.png
           test -s gui-review/GUI-Raw-Unmask-4-Bands.png
       - uses: actions/upload-artifact@v4
         with:

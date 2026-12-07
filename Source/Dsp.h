@@ -30,6 +30,8 @@ enum class UnmaskStereoMode { stereo, mid, side };
 inline constexpr int maxUnmaskBands = 4;
 inline constexpr double maxDuckDepthDb = 24.;
 inline constexpr double defaultPeakDuckCeilingDb = -6.;
+inline constexpr double defaultPeakDuckAttackMs = 0.;
+inline constexpr double defaultPeakDuckReleaseMs = 5.;
 
 // Reserve room for either polarity of the key. If the bass alone exceeds the
 // ceiling, the key may consume that existing peak budget without raising it.
@@ -59,7 +61,7 @@ struct Settings {
     bool duckMultiband = false;
     bool duckPeak = false;
     double duckPeakCeilingDb = defaultPeakDuckCeilingDb;
-    double duckPeakAttackMs = 0, duckPeakReleaseMs = 0;
+    double duckPeakAttackMs = defaultPeakDuckAttackMs, duckPeakReleaseMs = defaultPeakDuckReleaseMs;
     std::array<double,3> duckBands{1,.65,.35}; // Body, Punch, Click
     double duckLowHz = 0; // Zero retains the legacy three-band path.
     double duckAmountDb = 3, duckAttackMs = 1.5, duckReleaseMs = 65;

@@ -122,9 +122,9 @@ int interactionTests(){
         ensure(processor->parameters.getRawParameterValue("duck.peak")->load()==1 &&
                gui->control("duck.peakCeiling")->isVisible() && !gui->control("duck.amount")->isVisible() &&
                peakAttack->isVisible() && peakRelease->isVisible() &&
-               peakAttack->slider.getValue()==0 && peakRelease->slider.getValue()==0 &&
+               peakAttack->slider.getValue()==0 && peakRelease->slider.getValue()==5 &&
                !gui->control("duck.attack")->isVisible() && !gui->control("duck.multiband")->isVisible(),
-               "Peak Duck did not expose its ceiling and independent zero-default timings");
+               "Peak Duck did not expose its ceiling and 0 ms / 5 ms defaults");
         processor->prepareToPlay(rate,256);
         buffer.clear();
         for (int n=0;n<256;++n) buffer.setSample(0,n,-.2f);
@@ -132,10 +132,13 @@ int interactionTests(){
         buffer.setSample(1,1,.5f);
         processor->processBlock(buffer,midi);
         const double room=bassdeamon::gain(-12)-.125;
+
+        const double firstReleaseSample=-.2*(1-std::exp(-1./(.005*rate)));
         ensure(std::abs(buffer.getSample(0,0)+room)<1e-6 && buffer.getSample(0,1)==0 &&
-               buffer.getSample(0,2)==-.2f,"Peak Duck headroom, mute or instant recovery is wrong");
+               std::abs(buffer.getSample(0,2)-firstReleaseSample)<1e-7,
+               "Peak Duck headroom, mute or default 5 ms recovery is wrong");
         gui->refreshVisuals(clock+50);
-        ensure(gui->duckGr>=239.95f && processor->duckReduction.load()==0,
+        ensure(gui->duckGr>=239.95f && processor->duckReduction.load()<.01f,
                "Peak Duck meter lost a one-sample mute");
 
         peakAttack->slider.setValue(4,juce::sendNotificationSync);
@@ -170,6 +173,7 @@ int interactionTests(){
         gui->refreshDisplayPage();
         ensure(processor->parameters.getRawParameterValue("duck.peak")->load()==0 &&
                std::abs(processor->parameters.getRawParameterValue("duck.peakCeiling")->load()+6)<.001f &&
+               processor->parameters.getRawParameterValue("duck.peakRelease")->load()==5 &&
                gui->control("duck.amount")->isVisible() && gui->control("duck.attack")->isVisible() &&
                !peakAttack->isVisible() && !peakRelease->isVisible(),"Old sessions inherited the Peak Duck settings");
         processor->setStateInformation(peakState.getData(),int(peakState.getSize()));

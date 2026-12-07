@@ -76,6 +76,10 @@ int captureGui(const juce::File& output){
         visualTick();
     }
     if (p.duckReduction.load()<1.f || !save(output.getSiblingFile("GUI-Duck-Raw.png"))) return 1;
+    setPhase("duck.peak",1);
+    timedGui->refreshDisplayPage();
+    if (!save(output.getSiblingFile("GUI-Raw-Peak-Duck.png"))) return 1;
+    setPhase("duck.peak",0);
     setPhase("duck.on",0);
     setPhase("phase.on",1);
     setPhase("phase.rotate",1);
@@ -210,6 +214,10 @@ int captureGui(const juce::File& output){
         return 1;
     }
     if (!save(output.getSiblingFile("GUI-Raw-Unmask-4-Bands.png"))) return 1;
+    if (gui->unmaskTotalPath.isEmpty()) {
+        std::cerr << "The RAW POST capture is missing the combined Unmask curve" << '\n';
+        return 1;
+    }
     std::cout<<"PASS RAW capture shows four simultaneous Unmask bands"<<'\n';
     std::cout<<output.getFullPathName()<<'\n';return 0;
 }
