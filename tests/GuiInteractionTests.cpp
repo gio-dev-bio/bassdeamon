@@ -138,8 +138,10 @@ int interactionTests(){
                std::abs(buffer.getSample(0,2)-firstReleaseSample)<1e-7,
                "Peak Duck headroom, mute or default 5 ms recovery is wrong");
         gui->refreshVisuals(clock+50);
-        ensure(gui->duckGr>=239.95f && processor->duckReduction.load()<.01f,
-               "Peak Duck meter lost a one-sample mute");
+        ensure(gui->duckGr>=239.95f,"Peak Duck meter lost a one-sample mute");
+        const double endGain=-std::expm1(-(buffer.getNumSamples()-2)/(.005*rate));
+        ensure(std::abs(processor->duckReduction.load()+bassdeamon::db(endGain))<1e-5,
+               "Peak Duck end-of-block gain did not follow the default release");
 
         peakAttack->slider.setValue(4,juce::sendNotificationSync);
         peakRelease->slider.setValue(16,juce::sendNotificationSync);
