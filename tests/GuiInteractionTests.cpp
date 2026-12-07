@@ -625,6 +625,9 @@ int interactionTests(){
 
     set("duck.peak",1);
     set("duck.peakCeiling",-3);
+    // Keep this residual-overlap fixture on instantaneous recovery: 5 ms
+    // Peak Duck can also clear one of its two deliberately close levels.
+    set("duck.peakRelease",0);
     set("unmask.kickReferenceHz",55);
     for (int b = 0; b < 560; ++b) {
         for (int n = 0; n < 256; ++n) {
