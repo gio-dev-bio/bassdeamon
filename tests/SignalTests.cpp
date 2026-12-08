@@ -29,10 +29,13 @@ void verifyPeakDuck() {
     Settings settings;
     settings.glue=settings.unmask=false;
     settings.duck=settings.duckPeak=true;
+    const auto newDefaults=settings;
+    if (settings.duckPeakAttackMs!=3 || settings.duckPeakReleaseMs!=25 ||
+        settings.duckPeakHoldMs!=12 || settings.duckPeakMaxCutDb!=4 || settings.duckPeakCeilingDb!=-3)
+        throw std::runtime_error("Incorrect default Peak Duck settings");
     settings.duckPeakCeilingDb=ceilingDb;
-    if (settings.duckPeakAttackMs!=0 || settings.duckPeakReleaseMs!=5)
-        throw std::runtime_error("Incorrect default Peak Duck timing");
-    settings.duckPeakReleaseMs=0;
+    settings.duckPeakAttackMs=settings.duckPeakReleaseMs=settings.duckPeakHoldMs=0;
+    settings.duckPeakMaxCutDb=unlimitedPeakDuckCutDb;
     // The classic Duck controls are independent of the peak limit.
     settings.duckAmountDb=0;
     settings.duckMultiband=true;
@@ -113,7 +116,51 @@ void verifyPeakDuck() {
         engine.process(output,1,nullptr,0,1,settings);
         if (bass!=.25f) throw std::runtime_error("Peak Duck held reduction after removing the sidechain bus");
         settings.duckPeakReleaseMs=0;
+
+        const auto old=settings;
+        settings=newDefaults;
+        settings.duckPeakAttackMs=0;
+        const auto held=process(step,&step.k,&step.k,2,31);
+        const auto heldPartitioned=process(step,&step.k,&step.k,2,511);
+        if (held.l!=heldPartitioned.l || held.r!=heldPartitioned.r)
+            throw std::runtime_error("Peak Duck Hold depends on host block size");
+        const int holdSamples=int(std::round(settings.duckPeakHoldMs*.001*rate));
+        const double cutFloor=gain(-settings.duckPeakMaxCutDb);
+        for (int i=0;i<totalSamples;++i) {
+            const double recovered=i<hitSamples+holdSamples ? cutFloor
+                : 1.+(cutFloor-1.)*std::exp(-(i-hitSamples-holdSamples+1)/(.001*settings.duckPeakReleaseMs*rate));
+            if (std::abs(held.l[i]-.25*recovered)>3e-8 || std::abs(held.r[i]+.125*recovered)>3e-8)
+                throw std::runtime_error("Peak Duck Hold, Max Cut or linked release differed from the expected envelope");
+        }
+        if (rate==44100) {
+            Signal steady;
+            steady.l.resize(2*rate);steady.r.resize(2*rate);steady.k.resize(2*rate);
+            for (int n=0;n<2*rate;++n) {
+                steady.l[n]=steady.r[n]=float(gain(-8)*std::sin(2*pi*55*n/rate));
+                steady.k[n]=float(gain(-4)*std::sin(2*pi*60*n/rate));
+            }
+            settings=old;settings.duckPeakReleaseMs=5;
+            const auto prior=process(steady,&steady.k,&steady.k,2,127);
+            settings=newDefaults;
+            const auto current=process(steady,&steady.k,&steady.k,2,127);
+            const auto residual=[&](const auto& samples) {
+                double s=0,c=0,total=0;
+                for (int n=rate;n<2*rate;++n) {
+                    const double x=samples[n], angle=2*pi*55*n/rate;
+                    s+=x*std::sin(angle);c+=x*std::cos(angle);total+=x*x;
+                }
+                const double fundamental=2*(s*s+c*c)/rate;
+                return std::sqrt(std::max(0.,total-fundamental)/fundamental);
+            };
+            const auto oldResidue=residual(prior.l), currentResidue=residual(current.l);
+            if (oldResidue<.5 || currentResidue>.02)
+                throw std::runtime_error("Peak Duck settings did not suppress the sustained-key intermodulation");
+            std::cout<<"PASS Peak Duck sustained 55 / 60 Hz residual: "
+                     <<100*oldResidue<<"% -> "<<100*currentResidue<<"%\n";
+        }
+        settings=old;
     }
+    std::cout<<"PASS Peak Duck Hold and Max Cut timing from 44.1 to 192 kHz\n";
     std::cout<<"PASS Peak Duck broadband and tonal headroom, mono/stereo linking and block invariance\n";
     std::cout<<"PASS Peak Duck Attack and Release timing from 44.1 to 192 kHz, immediate bypass without sidechain\n";
 }

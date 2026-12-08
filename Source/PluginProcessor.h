@@ -125,7 +125,7 @@ private:
     std::vector<bassdeamon::AutoMixFrame> autoAudio;
     std::future<bassdeamon::AutoMixResult> autoWorker;
     bassdeamon::AutoMixResult autoResult;
-    static constexpr size_t parameterCount=80;
+    static constexpr size_t parameterCount=82;
     std::array<std::atomic<float>,parameterCount> autoParameters{};
     std::array<float,parameterCount> autoOriginal{};
     std::atomic<bool> hostBypassed{false};

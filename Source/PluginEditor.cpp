@@ -437,11 +437,22 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     addKnob("duck.amount","AMOUNT"," dB",false,{},"Maximum Duck attenuation.");
     addSwitch("duck.peak","PEAK DUCK",{},"Ring Modulation Sidechain. Reserve headroom for each kick sample with linked full-band bass gain.");
     addKnob("duck.peakCeiling","CEILING"," dBFS",false,{},
-        "Combined peak target at the Duck stage. At 0 ms attack, Duck makes the available room for each kick sample.");
+        "Combined peak target at the Duck stage. Attack and Max Cut can allow peaks above the target.");
     addKnob("duck.peakAttack","ATTACK"," ms",false,{},
         "0 ms reserves headroom immediately. Longer attack softens the onset and may let peaks exceed Ceiling.");
     addKnob("duck.peakRelease","RELEASE"," ms",false,{},
-        "Controls how quickly the bass returns as the kick leaves more headroom. At 0 ms recovery is immediate.");
+        "Controls how quickly bass returns after Hold. At 0 ms recovery is immediate when Hold ends.");
+    addKnob("duck.peakHold","HOLD"," ms",false,{},
+        "Hold the deepest cut between nearby kick crests before starting release.");
+    auto& peakMaxCut=addKnob("duck.peakMaxCut","MAX CUT"," dB",false,{},
+        "Maximum bass attenuation. FULL allows the entire cut, including mute.");
+    peakMaxCut.slider.textFromValueFunction=[](double value) -> juce::String {
+        return value>=bassdeamon::unlimitedPeakDuckCutDb ? "FULL" : juce::String(value,1)+" dB";
+    };
+    peakMaxCut.slider.valueFromTextFunction=[](const juce::String& text) {
+        return text.trim().equalsIgnoreCase("FULL") ? bassdeamon::unlimitedPeakDuckCutDb : std::abs(text.getDoubleValue());
+    };
+    peakMaxCut.slider.updateText();
     addKnob("duck.attack","ATTACK"," ms",false,{},"Duck attack, 0 to 20 ms.");
     addKnob("duck.release","RELEASE"," ms",false,{},"Duck release in milliseconds.");
     addSwitch("duck.multiband","LOW-BAND",{},"Switch between full-band and low-band ducking.");
@@ -735,8 +746,10 @@ void BassDeamonEditor::layoutMain() {
         knob->resized();
     };
     duckField("duck.attack",{655,timingAttackY,100,26});duckField("duck.release",{655,timingReleaseY,100,26});
-    duckField("duck.peakAttack",control("duck.attack")->getBounds());
-    duckField("duck.peakRelease",control("duck.release")->getBounds());
+    duckField("duck.peakAttack",{637,timingAttackY,62,26});
+    duckField("duck.peakHold",{706,timingAttackY,62,26});
+    duckField("duck.peakRelease",{637,timingReleaseY,62,26});
+    duckField("duck.peakMaxCut",{706,timingReleaseY,62,26});
     place("duck.releaseNote",{655,timingReleaseY,100,26});place("duck.timing",{490,timingReleaseY,128,25});
     duckField("duck.lowHz",{490,timingAttackY,128,25});
 
@@ -795,6 +808,8 @@ void BassDeamonEditor::refreshDisplayPage() {
     control("duck.peakCeiling")->setVisible(peakDuck);
     control("duck.peakAttack")->setVisible(peakDuck);
     control("duck.peakRelease")->setVisible(peakDuck);
+    control("duck.peakHold")->setVisible(peakDuck);
+    control("duck.peakMaxCut")->setVisible(peakDuck);
     control("duck.amount")->setVisible(!peakDuck && !showDuckAdvanced);
     control("duck.lowHz")->setVisible(!peakDuck && showDuckAdvanced);
     control("duck.attack")->setVisible(!peakDuck);
@@ -994,10 +1009,15 @@ void BassDeamonEditor::paintConsole(juce::Graphics& g) {
     } else if (processor.parameters.getRawParameterValue("unmask.track")->load()>.5f) {
         console::text(g,"BANDS",{955,512,54,22},12,console::muted);
     }
-    if (peakDuck)
+    if (peakDuck) {
         console::text(g,"RING MODULATION SIDECHAIN",{432,733,337,23},14,console::amber,juce::Justification::centred);
-    console::text(g,"ATTACK",{655,timingAttackY-19,100,19},12,console::muted);
-    console::text(g,"RELEASE",{655,timingReleaseY-19,100,19},12,console::muted);
+        console::text(g,"HOLD",{706,timingAttackY-19,62,19},12,console::muted);
+        console::text(g,"MAX CUT",{706,timingReleaseY-19,62,19},12,console::muted);
+    }
+    const float duckTimingX=peakDuck?637.f:655.f;
+    const float duckTimingWidth=peakDuck?62.f:100.f;
+    console::text(g,"ATTACK",{duckTimingX,timingAttackY-19,duckTimingWidth,19},12,console::muted);
+    console::text(g,"RELEASE",{duckTimingX,timingReleaseY-19,duckTimingWidth,19},12,console::muted);
     if (!peakDuck && showDuckAdvanced) {
         console::text(g,"LOW-BAND FREQUENCY",{490,timingAttackY-19,145,19},12,console::muted);
         console::text(g,"RELEASE MODE",{490,timingReleaseY-19,128,19},12,console::muted);

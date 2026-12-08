@@ -3,7 +3,7 @@
 #include <optional>
 
 namespace {
-constexpr std::array<const char*, 80> ids{
+constexpr std::array<const char*, 82> ids{
     "glue.on", "glue.amount", "glue.lock", "phase.on", "phase.invert", "phase.delay",
     "phase.rotate", "phase.frequency", "unmask.on", "unmask.amount", "unmask.delta",
     "glue.agc", "glue.agcLock", "phase.agc", "phase.agcLock", "unmask.agc", "unmask.agcLock",
@@ -13,7 +13,7 @@ constexpr std::array<const char*, 80> ids{
     "glue.timing","glue.attackMs","glue.releaseMs","glue.attackNote","glue.releaseNote",
     "unmask.timing","unmask.attackNote","unmask.releaseNote","view.range","view.hold",
     "view.spectrum","view.minHz","view.maxHz","unmask.attenuation","unmask.controlDb","unmask.stereoMode","unmask.focusMinHz","unmask.focusMaxHz","kickEq.on","kickEq.frequency","kickEq.cut","subMono.on","subMono.hz","duck.on","duck.amount","duck.attack","duck.release","duck.timing","duck.releaseNote","tube.oversampling","duck.multiband","duck.body","duck.punch","duck.click","phase.angle","duck.lowHz","balance.trim","balance.lowHz","balance.splitHz","balance.highHz","unmask.kickReferenceHz",
-    "duck.peak","duck.peakCeiling","duck.peakAttack","duck.peakRelease","unmask.bands"};
+    "duck.peak","duck.peakCeiling","duck.peakAttack","duck.peakRelease","unmask.bands","duck.peakHold","duck.peakMaxCut"};
 }
 
 BassDeamonProcessor::BassDeamonProcessor()
@@ -129,6 +129,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout BassDeamonProcessor::layout(
     continuous("duck.peakAttack", "Peak Duck attack (ms)", 0, 20, float(bassdeamon::defaultPeakDuckAttackMs), .01f);
     continuous("duck.peakRelease", "Peak Duck release (ms)", 0, 350, float(bassdeamon::defaultPeakDuckReleaseMs), .01f);
     choice("unmask.bands", "UNMASK simultaneous bands", {"1","2","3","4"}, 1);
+    continuous("duck.peakHold", "Peak Duck hold (ms)", 0, 100, float(bassdeamon::defaultPeakDuckHoldMs), .01f);
+    continuous("duck.peakMaxCut", "Peak Duck maximum cut (dB)", 0, float(bassdeamon::unlimitedPeakDuckCutDb),
+               float(bassdeamon::defaultPeakDuckMaxCutDb), .1f);
     return p;
 }
 
@@ -195,6 +198,7 @@ bassdeamon::Settings BassDeamonProcessor::readSettings(bool proposal) const noex
     s.active=value(18)>.5f;
     s.duckPeak=value(75)>.5f; s.duckPeakCeilingDb=value(76);
     s.duckPeakAttackMs=value(77); s.duckPeakReleaseMs=value(78);
+    s.duckPeakHoldMs=value(80); s.duckPeakMaxCutDb=value(81);
     s.tube.enabled=value(26)>.5f;s.tube.driveDb=value(27);s.tube.amount=value(28);
     s.tube.sourceHz=value(29);s.tube.colour=value(30);s.tube.autoGain=value(31)>.5f;
     s.tube.gainLock=value(32)>.5f;s.tube.audition=value(33)>.5f; s.tube.oversampling=value(63)>.5f?4:2;
@@ -739,14 +743,17 @@ void BassDeamonProcessor::setStateInformation(const void* data, int bytes) {
             const bool savedPeakMode=incoming.getChildWithProperty("id","duck.peak").isValid();
             if (!savedPeakMode)
                 parameters.getParameter("duck.peak")->setValueNotifyingHost(0);
-            for (const auto* id : {"duck.peakCeiling","duck.peakAttack","duck.peakRelease"}) {
+            // Preserve the response of older sessions that predate these parameters.
+            const std::array<std::pair<const char*,float>,5> oldPeakDefaults{{
+                {"duck.peakCeiling",-6.f}, {"duck.peakAttack",0.f},
+                {"duck.peakRelease",savedPeakMode?0.f:5.f}, {"duck.peakHold",0.f},
+                {"duck.peakMaxCut",float(bassdeamon::unlimitedPeakDuckCutDb)}
+            }};
+            for (const auto& [id, value] : oldPeakDefaults) {
                 if (incoming.getChildWithProperty("id",id).isValid()) continue;
                 auto* parameter=parameters.getParameter(id);
-                parameter->setValueNotifyingHost(parameter->getDefaultValue());
+                parameter->setValueNotifyingHost(parameter->convertTo0to1(value));
             }
-            // Preserve instantaneous recovery for presets from before Peak Duck had timing controls.
-            if (savedPeakMode && !incoming.getChildWithProperty("id","duck.peakRelease").isValid())
-                parameters.getParameter("duck.peakRelease")->setValueNotifyingHost(0);
             for (int i = 0; i < incoming.getNumChildren(); ++i) {
                 const auto child = incoming.getChild(i);
                 if (auto* parameter = parameters.getParameter(child.getProperty("id").toString())) {
