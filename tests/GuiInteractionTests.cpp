@@ -41,15 +41,17 @@ int interactionTests(){
         juce::MidiBuffer midi;
         auto& state=processor->parameters;
         ensure(state.getRawParameterValue("duck.peak")->load()==1 &&
-               state.getRawParameterValue("duck.on")->load()==0 &&
-               state.getRawParameterValue("duck.peakAttack")->load()==3 &&
-               state.getRawParameterValue("duck.peakRelease")->load()==25 &&
-               state.getRawParameterValue("duck.peakHold")->load()==12 &&
-               state.getRawParameterValue("duck.peakMaxCut")->load()==4 &&
-               std::abs(state.getRawParameterValue("duck.peakCeiling")->load()+3)<.001f &&
-               gui->control("duck.peakCeiling")->isVisible() &&
+               state.getRawParameterValue("duck.on")->load()==0,
+               "A fresh instance must start with Peak Duck selected and Duck off");
+        ensure(std::abs(state.getRawParameterValue("duck.peakAttack")->load()-3)<.0001f &&
+               std::abs(state.getRawParameterValue("duck.peakRelease")->load()-25)<.0001f &&
+               std::abs(state.getRawParameterValue("duck.peakHold")->load()-12)<.0001f &&
+               std::abs(state.getRawParameterValue("duck.peakMaxCut")->load()-4)<.0001f &&
+               std::abs(state.getRawParameterValue("duck.peakCeiling")->load()+3)<.0001f,
+               "A fresh instance has incorrect Peak Duck parameter defaults");
+        ensure(gui->control("duck.peakCeiling")->isVisible() &&
                gui->control("duck.peakHold")->isVisible() && gui->control("duck.peakMaxCut")->isVisible(),
-               "A fresh instance must show the default Peak Duck controls with Duck off");
+               "A fresh instance must show Ceiling, Hold and Max Cut");
         for (int n=0;n<block;++n) {buffer.setSample(0,n,.25f);buffer.setSample(1,n,.85f);}
         processor->processBlock(buffer,midi);
         for (int n=0;n<block;++n)
@@ -141,7 +143,7 @@ int interactionTests(){
         ensure(processor->parameters.getRawParameterValue("duck.peak")->load()==1 &&
                gui->control("duck.peakCeiling")->isVisible() && !gui->control("duck.amount")->isVisible() &&
                peakAttack->isVisible() && peakRelease->isVisible() &&
-               peakAttack->slider.getValue()==3 && peakRelease->slider.getValue()==25 &&
+               std::abs(peakAttack->slider.getValue()-3)<.0001 && std::abs(peakRelease->slider.getValue()-25)<.0001 &&
                !gui->control("duck.attack")->isVisible() && !gui->control("duck.multiband")->isVisible(),
                "Peak Duck did not expose its ceiling and new timings");
         ensure(peakAttack->slider.getSliderStyle()==juce::Slider::RotaryHorizontalVerticalDrag &&
@@ -208,7 +210,7 @@ int interactionTests(){
         gui->refreshDisplayPage();
         ensure(processor->parameters.getRawParameterValue("duck.peak")->load()==0 &&
                std::abs(processor->parameters.getRawParameterValue("duck.peakCeiling")->load()+6)<.001f &&
-               processor->parameters.getRawParameterValue("duck.peakRelease")->load()==5 &&
+               std::abs(processor->parameters.getRawParameterValue("duck.peakRelease")->load()-5)<.0001f &&
                gui->control("duck.amount")->isVisible() && gui->control("duck.attack")->isVisible() &&
                !peakAttack->isVisible() && !peakRelease->isVisible(),"Old sessions inherited the Peak Duck settings");
         processor->setStateInformation(peakState.getData(),int(peakState.getSize()));
