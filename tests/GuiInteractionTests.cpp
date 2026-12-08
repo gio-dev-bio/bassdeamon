@@ -144,6 +144,14 @@ int interactionTests(){
                peakAttack->slider.getValue()==3 && peakRelease->slider.getValue()==25 &&
                !gui->control("duck.attack")->isVisible() && !gui->control("duck.multiband")->isVisible(),
                "Peak Duck did not expose its ceiling and new timings");
+        ensure(peakAttack->slider.getSliderStyle()==juce::Slider::RotaryHorizontalVerticalDrag &&
+               peakRelease->slider.getSliderStyle()==juce::Slider::RotaryHorizontalVerticalDrag &&
+               peakAttack->slider.getTextBoxPosition()==juce::Slider::TextBoxBelow &&
+               peakRelease->slider.getTextBoxPosition()==juce::Slider::TextBoxBelow &&
+               peakAttack->getRight()<=peakRelease->getX() &&
+               peakAttack->getBottom()<=gui->control("duck.peakHold")->getY() &&
+               peakRelease->getBottom()<=gui->control("duck.peakMaxCut")->getY(),
+               "Peak Duck timing knobs overlap other controls or lost their numeric readouts");
         set("duck.peakAttack",0);set("duck.peakRelease",5);
         set("duck.peakHold",0);set("duck.peakMaxCut",float(bassdeamon::unlimitedPeakDuckCutDb));
         processor->prepareToPlay(rate,256);
@@ -470,8 +478,21 @@ int interactionTests(){
     set("duck.peak",0);
     editor->refreshDisplayPage();
     editor->duckAdvanced.onClick();
-    ensure(editor->control("duck.release")->isVisible()&&
-           inColumn(*editor->control("duck.release"),413),"Advanced DUCK escaped the middle column");
+    auto* duckAttack=static_cast<BassDeamonEditor::Knob*>(editor->control("duck.attack"));
+    auto* duckRelease=static_cast<BassDeamonEditor::Knob*>(editor->control("duck.release"));
+    auto* duckReleaseNote=editor->control("duck.releaseNote");
+    ensure(duckAttack->isVisible()&&duckRelease->isVisible()&&
+           inColumn(*duckRelease,413)&&!duckReleaseNote->isVisible()&&
+           duckAttack->slider.getSliderStyle()==juce::Slider::RotaryHorizontalVerticalDrag&&
+           duckRelease->slider.getSliderStyle()==juce::Slider::RotaryHorizontalVerticalDrag,
+           "Advanced Duck timing knobs are missing or outside the middle column");
+    set("duck.timing",1);
+    editor->refreshDisplayPage();
+    ensure(duckAttack->isVisible()&&!duckRelease->isVisible()&&duckReleaseNote->isVisible()&&
+           duckRelease->getBounds().contains(duckReleaseNote->getBounds()),
+           "Synced Duck release should replace the release knob with the note selector");
+    set("duck.timing",0);
+    editor->refreshDisplayPage();
     editor->duckAdvanced.onClick();
     const auto showUnmaskAdvanced=[&](bool visible){
         editor->unmaskAdvanced.setToggleState(visible,juce::dontSendNotification);
