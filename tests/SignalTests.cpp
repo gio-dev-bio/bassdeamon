@@ -35,7 +35,7 @@ void verifyPeakDuck() {
         throw std::runtime_error("Incorrect default Peak Duck settings");
     settings.duckPeakCeilingDb=ceilingDb;
     settings.duckPeakAttackMs=settings.duckPeakReleaseMs=settings.duckPeakHoldMs=0;
-    settings.duckPeakMaxCutDb=unlimitedPeakDuckCutDb;
+    settings.duckPeakMaxCutDb=bassdeamon::unlimitedPeakDuckCutDb;
     // The classic Duck controls are independent of the peak limit.
     settings.duckAmountDb=0;
     settings.duckMultiband=true;
@@ -125,7 +125,7 @@ void verifyPeakDuck() {
         if (held.l!=heldPartitioned.l || held.r!=heldPartitioned.r)
             throw std::runtime_error("Peak Duck Hold depends on host block size");
         const int holdSamples=int(std::round(settings.duckPeakHoldMs*.001*rate));
-        const double cutFloor=gain(-settings.duckPeakMaxCutDb);
+        const double cutFloor=bassdeamon::gain(-settings.duckPeakMaxCutDb);
         for (int i=0;i<totalSamples;++i) {
             const double recovered=i<hitSamples+holdSamples ? cutFloor
                 : 1.+(cutFloor-1.)*std::exp(-(i-hitSamples-holdSamples+1)/(.001*settings.duckPeakReleaseMs*rate));
@@ -136,8 +136,8 @@ void verifyPeakDuck() {
             Signal steady;
             steady.l.resize(2*rate);steady.r.resize(2*rate);steady.k.resize(2*rate);
             for (int n=0;n<2*rate;++n) {
-                steady.l[n]=steady.r[n]=float(gain(-8)*std::sin(2*pi*55*n/rate));
-                steady.k[n]=float(gain(-4)*std::sin(2*pi*60*n/rate));
+                steady.l[n]=steady.r[n]=float(bassdeamon::gain(-8)*std::sin(2*pi*55*n/rate));
+                steady.k[n]=float(bassdeamon::gain(-4)*std::sin(2*pi*60*n/rate));
             }
             settings=old;settings.duckPeakReleaseMs=5;
             const auto prior=process(steady,&steady.k,&steady.k,2,127);
