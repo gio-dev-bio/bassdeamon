@@ -29,28 +29,24 @@ struct AgcSettings { bool enabled = false, locked = false; };
 enum class UnmaskStereoMode { stereo, mid, side };
 inline constexpr int maxUnmaskBands = 4;
 inline constexpr double maxDuckDepthDb = 24.;
-// Peak Duck follows the sidechain-ducking model of a lookahead compactor:
-// the bass gain is 1 - level/threshold, where level is the kick envelope
-// scaled by Range. Attack is lookahead: the cut is complete when the kick
-// reaches the (delayed) bass, never after it.
+// Peak Duck mutes the bass while the kick is above Threshold and fades it
+// back in afterwards. Attack is lookahead: the fade-out completes when the
+// kick reaches the (delayed) bass, never after it.
 inline constexpr double peakDuckLookaheadMs = 10.;
-inline constexpr double defaultPeakDuckCeilingDb = 0.;
-inline constexpr double defaultPeakDuckAttackMs = 5.;
-inline constexpr double defaultPeakDuckReleaseMs = 60.;
-inline constexpr double defaultPeakDuckHoldMs = 20.;
-inline constexpr double defaultPeakDuckMaxCutDb = 12.;
-inline constexpr double defaultPeakDuckRangePercent = 100.;
-inline constexpr double unlimitedPeakDuckCutDb = 60.;
+inline constexpr double defaultPeakDuckCeilingDb = -30.;
+inline constexpr double minimumPeakDuckThresholdDb = -60.;
+inline constexpr double defaultPeakDuckAttackMs = 2.;
+inline constexpr double defaultPeakDuckReleaseMs = 30.;
+inline constexpr double defaultPeakDuckHoldMs = 10.;
 // The kick detector bridges the gaps between waveform crests (half a period
-// of a 40 Hz kick), so the gain never follows the kick waveform itself.
+// of a 40 Hz kick), so the gate never follows the kick waveform itself.
 inline constexpr double peakDuckCrestBridgeMs = 12.5;
 inline constexpr double peakDuckMinimumReleaseMs = 10.;
-inline constexpr double peakDuckRmsWindowMs = 10.;
-
-// Gain requested for a kick envelope level. Silence at or above threshold.
-inline double peakDuckGain(double level, double threshold) noexcept {
-    return std::clamp(1. - level / std::max(threshold, 1e-9), 0., 1.);
-}
+// The bass reopens only once the kick is this far below Threshold, so a
+// decaying tail cannot chatter around the threshold.
+inline constexpr double peakDuckMuteHysteresisDb = 3.;
+// The bass always fades out before the kick, never in one step.
+inline constexpr double peakDuckMinimumAttackMs = 1.;
 
 inline double phaseDegreesAtReference(double degrees,double fromHz,double toHz,double sr) noexcept {
     if(std::abs(degrees)<1e-9)return 0;
@@ -73,9 +69,7 @@ struct Settings {
     bool duckPeak = false;
     double duckPeakCeilingDb = defaultPeakDuckCeilingDb;
     double duckPeakAttackMs = defaultPeakDuckAttackMs, duckPeakReleaseMs = defaultPeakDuckReleaseMs;
-    double duckPeakHoldMs = defaultPeakDuckHoldMs, duckPeakMaxCutDb = defaultPeakDuckMaxCutDb;
-    double duckPeakRangePercent = defaultPeakDuckRangePercent;
-    bool duckPeakRms = false;
+    double duckPeakHoldMs = defaultPeakDuckHoldMs;
     std::array<double,3> duckBands{1,.65,.35}; // Body, Punch, Click
     double duckLowHz = 0; // Zero retains the legacy three-band path.
     double duckAmountDb = 3, duckAttackMs = 1.5, duckReleaseMs = 65;
@@ -470,7 +464,7 @@ public:
         // One spare slot distinguishes a full queue from an empty one.
         peakDuckMinValue.assign(lookaheadSize + 1, 1.);
         peakDuckMinIndex.assign(lookaheadSize + 1, 0);
-        peakDuckAverage.assign(lookaheadSize, 1.);
+        for (auto& average : peakDuckAverage) average.data.assign(lookaheadSize, 1.);
         peakDuckAttackSamples = -1;
         kickEqFilters = {};
         nextKickEqFilters = {};
@@ -644,7 +638,8 @@ public:
 
 private:
     int peakDuckAttackFor(const Settings& s) const noexcept {
-        return int(std::round(std::clamp(s.duckPeakAttackMs, 0., peakDuckLookaheadMs) * .001 * sampleRate));
+        return int(std::round(std::clamp(s.duckPeakAttackMs, peakDuckMinimumAttackMs, peakDuckLookaheadMs)
+                              * .001 * sampleRate));
     }
     void delayChunk(float* const* bass, int channels, const float* const* kick, int kickChannels,
                     int offset, int count, int attack) noexcept {
@@ -824,22 +819,19 @@ public:
         duckBandMix.set(duckBandTarget,rampSamples);
         duckPeakMix.set(peakDuckTarget,rampSamples);
         const bool runPeakDuck = peakDuckTarget > 0 || !duckPeakMix.finished();
-        const double peakDuckThreshold = runPeakDuck ? gain(std::clamp(s.duckPeakCeilingDb,-36.,0.)) : 1.;
-        const double peakDuckRange = std::clamp(s.duckPeakRangePercent, 0., 200.) * .01;
+        const double peakDuckThreshold = runPeakDuck
+            ? gain(std::clamp(s.duckPeakCeilingDb,minimumPeakDuckThresholdDb,0.)) : 1.;
+        const double peakDuckReopen = gain(-peakDuckMuteHysteresisDb);
         const double peakDuckRelease = runPeakDuck
-            ? pole(std::clamp(s.duckPeakReleaseMs,peakDuckMinimumReleaseMs,350.),sampleRate) : 0.;
+            ? pole(.5*std::clamp(s.duckPeakReleaseMs,peakDuckMinimumReleaseMs,350.),sampleRate) : 0.;
         const double peakDetectorRelease = runPeakDuck ? pole(peakDuckMinimumReleaseMs,sampleRate) : 0.;
-        const double peakRmsPole = runPeakDuck ? pole(peakDuckRmsWindowMs,sampleRate) : 0.;
         const int peakBridgeSamples = int(std::round(peakDuckCrestBridgeMs*.001*sampleRate));
         const int peakHoldSamples = runPeakDuck ? int(std::round(std::clamp(s.duckPeakHoldMs,0.,100.)*.001*sampleRate)) : 0;
-        const double peakGainFloor = runPeakDuck && s.duckPeakMaxCutDb<unlimitedPeakDuckCutDb
-            ? gain(-std::clamp(s.duckPeakMaxCutDb,0.,unlimitedPeakDuckCutDb)) : 0.;
         // Without lookahead the attack ramp would only delay the cut.
         const int peakAttackSamples = lookaheadSamples > 0 ? std::min(peakDuckAttackFor(s), lookaheadSamples) : 0;
         if (duckPeakMix.value()==0. || !duckHasKey) resetPeakDuckEnvelope();
         if (runPeakDuck && peakAttackSamples != peakDuckAttackSamples) resizePeakDuckAttack(peakAttackSamples);
         duckPeakHoldRemaining=std::min(duckPeakHoldRemaining,peakHoldSamples);
-        duckPeakHeldGain=std::max(duckPeakHeldGain,peakGainFloor);
         const bool envelopeActive = duckEnabled && (!s.duckPeak || duckPeakMix.value() < 1.);
         const double duckDepth = envelopeActive ? std::clamp(s.duckAmountDb,0.,maxDuckDepthDb) : 0.;
         const bool lowBand = s.duckLowHz > 0;
@@ -1176,32 +1168,31 @@ public:
                     for (int c=0;c<std::min(kickChannels,2);++c)
                         early[size_t(c)] = std::isfinite(kickDetector[c][n]) ? kickDetector[c][n] : 0;
                     if (kickChannels == 1) early[1] = early[0];
-                    double level;
-                    if (s.duckPeakRms) {
-                        duckPeakRmsPower = follow(duckPeakRmsPower, power(early,2), peakRmsPole);
-                        // A sine reads the same in both modes.
-                        level = std::sqrt(2 * duckPeakRmsPower);
+                    const double crest = std::max(std::abs(early[0]),std::abs(early[1]));
+                    if (crest >= duckPeakDetector) {
+                        duckPeakDetector = crest;
+                        duckPeakBridgeRemaining = peakBridgeSamples;
+                    } else if (duckPeakBridgeRemaining > 0) {
+                        --duckPeakBridgeRemaining;
                     } else {
-                        const double crest = std::max(std::abs(early[0]),std::abs(early[1]));
-                        if (crest >= duckPeakDetector) {
-                            duckPeakDetector = crest;
-                            duckPeakBridgeRemaining = peakBridgeSamples;
-                        } else if (duckPeakBridgeRemaining > 0) {
-                            --duckPeakBridgeRemaining;
-                        } else {
-                            duckPeakDetector = follow(duckPeakDetector, crest, peakDetectorRelease);
-                        }
-                        level = duckPeakDetector;
+                        duckPeakDetector = follow(duckPeakDetector, crest, peakDetectorRelease);
                     }
-                    const double requestedGain=std::max(peakGainFloor,peakDuckGain(level*peakDuckRange,peakDuckThreshold));
-                    // Hold, then release, the deepest cut.
+                    // Gate with hysteresis: closed (bass muted) while the kick
+                    // is above Threshold, open again 3 dB below it.
+                    if (duckPeakDetector>=peakDuckThreshold) duckPeakGateClosed=true;
+                    else if (duckPeakDetector<peakDuckThreshold*peakDuckReopen) duckPeakGateClosed=false;
+                    const double requestedGain=duckPeakGateClosed ? 0. : 1.;
+                    // Hold, then release, the mute.
                     if (requestedGain<=duckPeakHeldGain) {
-                        duckPeakHeldGain=requestedGain;
+                        duckPeakHeldGain=duckPeakReleaseStage=requestedGain;
                         duckPeakHoldRemaining=peakHoldSamples;
                     } else if (duckPeakHoldRemaining>0) {
                         --duckPeakHoldRemaining;
                     } else {
-                        duckPeakHeldGain=follow(duckPeakHeldGain,requestedGain,peakDuckRelease);
+                        // Two half-time stages: the return starts with zero
+                        // slope, so the bass fades in without a corner.
+                        duckPeakReleaseStage=follow(duckPeakReleaseStage,requestedGain,peakDuckRelease);
+                        duckPeakHeldGain=follow(duckPeakHeldGain,duckPeakReleaseStage,peakDuckRelease);
                     }
                     duckPeakSmoothedGain=peakDuckAttackRamp(duckPeakHeldGain);
                     for (int c=0;c<channels;++c) {
@@ -1859,24 +1850,46 @@ private:
     std::array<double,3> duckBandEnvelope{},duckBandReduction{};
     Ramp duckBandMix, duckPeakMix;
     void resetPeakDuckEnvelope() noexcept {
-        duckPeakSmoothedGain=duckPeakHeldGain=1.;
+        duckPeakSmoothedGain=duckPeakHeldGain=duckPeakReleaseStage=1.;
         duckPeakHoldRemaining=duckPeakBridgeRemaining=0;
-        duckPeakDetector=duckPeakRmsPower=0;
+        duckPeakDetector=0;
+        duckPeakGateClosed=false;
         if (peakDuckAttackSamples >= 0) resizePeakDuckAttack(peakDuckAttackSamples);
     }
     // Attack over the lookahead: a sliding minimum over attack+1 samples,
-    // averaged over the same window, ramps linearly into the deepest cut and
-    // completes it when the kick reaches the delayed bass.
+    // then two moving averages of half that length. The cut fades in along
+    // an S-curve, without slope corners, and is complete when the kick
+    // reaches the delayed bass.
+    struct MovingAverage {
+        std::vector<double> data;
+        int window = 1, position = 0;
+        double sum = 1;
+        void reset(int length, double value) noexcept {
+            window = std::clamp(length, 1, int(data.size()));
+            std::fill(data.begin(), data.end(), value);
+            sum = value * window;
+            position = 0;
+        }
+        double next(double input) noexcept {
+            auto& slot = data[size_t(position)];
+            sum += input - slot;
+            slot = input;
+            if (++position == window) {
+                position = 0;
+                // Remove accumulated rounding once per window.
+                sum = 0;
+                for (int i = 0; i < window; ++i) sum += data[size_t(i)];
+            }
+            return sum / window;
+        }
+    };
     void resizePeakDuckAttack(int attack) noexcept {
         if (peakDuckMinValue.empty()) return;
-        peakDuckAttackSamples = std::clamp(attack, 0, int(peakDuckAverage.size()) - 1);
+        peakDuckAttackSamples = std::clamp(attack, 0, int(peakDuckAverage[0].data.size()) - 1);
         peakDuckWindow = peakDuckAttackSamples + 1;
-        const double value = duckPeakSmoothedGain;
-        std::fill(peakDuckAverage.begin(), peakDuckAverage.end(), value);
-        peakDuckSum = value * peakDuckWindow;
+        for (auto& average : peakDuckAverage) average.reset(peakDuckAttackSamples / 2 + 1, duckPeakSmoothedGain);
         peakDuckMinFront = peakDuckMinBack = 0;
         peakDuckClock = 0;
-        peakDuckAveragePosition = 0;
     }
     double peakDuckAttackRamp(double input) noexcept {
         if (peakDuckWindow <= 1) return input;
@@ -1894,26 +1907,19 @@ private:
             peakDuckMinFront = (peakDuckMinFront + 1) % capacity;
         ++peakDuckClock;
         const double minimum = peakDuckMinValue[size_t(peakDuckMinFront)];
-        auto& slot = peakDuckAverage[size_t(peakDuckAveragePosition)];
-        peakDuckSum += minimum - slot;
-        slot = minimum;
-        if (++peakDuckAveragePosition == peakDuckWindow) {
-            peakDuckAveragePosition = 0;
-            // Remove accumulated rounding once per window.
-            peakDuckSum = 0;
-            for (int i = 0; i < peakDuckWindow; ++i) peakDuckSum += peakDuckAverage[size_t(i)];
-        }
-        return std::clamp(peakDuckSum / peakDuckWindow, 0., 1.);
+        const double faded = peakDuckAverage[1].next(peakDuckAverage[0].next(minimum));
+        // Settle exactly on the target, e.g. a true mute, without rounding residue.
+        return std::abs(faded - minimum) < 1e-12 ? minimum : std::clamp(faded, 0., 1.);
     }
-    double duckPeakSmoothedGain = 1., duckPeakHeldGain = 1.;
-    double duckPeakDetector = 0, duckPeakRmsPower = 0;
+    double duckPeakSmoothedGain = 1., duckPeakHeldGain = 1., duckPeakReleaseStage = 1.;
+    double duckPeakDetector = 0;
+    bool duckPeakGateClosed = false;
     int duckPeakHoldRemaining = 0, duckPeakBridgeRemaining = 0;
-    std::vector<double> peakDuckMinValue, peakDuckAverage;
+    std::vector<double> peakDuckMinValue;
+    std::array<MovingAverage,2> peakDuckAverage;
     std::vector<std::uint64_t> peakDuckMinIndex;
     int peakDuckAttackSamples = -1, peakDuckWindow = 1, peakDuckMinFront = 0, peakDuckMinBack = 0;
-    int peakDuckAveragePosition = 0;
     std::uint64_t peakDuckClock = 0;
-    double peakDuckSum = 1;
     int lookaheadSamples = 0, lookaheadHead = 0;
     std::array<std::vector<float>,2> lookaheadBass, lookaheadKick;
     std::array<std::array<float,lookaheadChunk>,2> lookaheadDryOut{}, lookaheadKickOut{}, lookaheadDetector{};

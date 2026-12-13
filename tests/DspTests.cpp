@@ -613,7 +613,6 @@ int main() {
             focused.duckPeakCeilingDb = -3;
             focused.duckPeakAttackMs = focused.duckPeakHoldMs = 0;
             focused.duckPeakReleaseMs = 5;
-            focused.duckPeakMaxCutDb = unlimitedPeakDuckCutDb;
             auto duckOnly = focused;
             duckOnly.unmask = false;
             Engine detector, baseline;

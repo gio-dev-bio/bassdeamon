@@ -3,7 +3,7 @@
 #include <optional>
 
 namespace {
-constexpr std::array<const char*, 84> ids{
+constexpr std::array<const char*, 81> ids{
     "glue.on", "glue.amount", "glue.lock", "phase.on", "phase.invert", "phase.delay",
     "phase.rotate", "phase.frequency", "unmask.on", "unmask.amount", "unmask.delta",
     "glue.agc", "glue.agcLock", "phase.agc", "phase.agcLock", "unmask.agc", "unmask.agcLock",
@@ -13,7 +13,7 @@ constexpr std::array<const char*, 84> ids{
     "glue.timing","glue.attackMs","glue.releaseMs","glue.attackNote","glue.releaseNote",
     "unmask.timing","unmask.attackNote","unmask.releaseNote","view.range","view.hold",
     "view.spectrum","view.minHz","view.maxHz","unmask.attenuation","unmask.controlDb","unmask.stereoMode","unmask.focusMinHz","unmask.focusMaxHz","kickEq.on","kickEq.frequency","kickEq.cut","subMono.on","subMono.hz","duck.on","duck.amount","duck.attack","duck.release","duck.timing","duck.releaseNote","tube.oversampling","duck.multiband","duck.body","duck.punch","duck.click","phase.angle","duck.lowHz","balance.trim","balance.lowHz","balance.splitHz","balance.highHz","unmask.kickReferenceHz",
-    "duck.peak","duck.peakCeiling","duck.peakAttack","duck.peakRelease","unmask.bands","duck.peakHold","duck.peakMaxCut","duck.peakRange","duck.peakRms"};
+    "duck.peak","duck.peakCeiling","duck.peakAttack","duck.peakRelease","unmask.bands","duck.peakHold"};
 }
 
 BassDeamonProcessor::BassDeamonProcessor()
@@ -125,16 +125,13 @@ juce::AudioProcessorValueTreeState::ParameterLayout BassDeamonProcessor::layout(
     continuous("balance.splitHz","Balance split (Hz)",40,150,70);
     continuous("balance.highHz","Balance high edge (Hz)",80,300,150);
     boolean("duck.peak", "Peak Duck", true);
-    continuous("duck.peakCeiling", "Peak Duck threshold (dBFS)", -36, 0, float(bassdeamon::defaultPeakDuckCeilingDb));
+    continuous("duck.peakCeiling", "Peak Duck threshold (dBFS)", float(bassdeamon::minimumPeakDuckThresholdDb), 0,
+               float(bassdeamon::defaultPeakDuckCeilingDb));
     continuous("duck.peakAttack", "Peak Duck attack/lookahead (ms)", 0, float(bassdeamon::peakDuckLookaheadMs),
                float(bassdeamon::defaultPeakDuckAttackMs), .01f);
     continuous("duck.peakRelease", "Peak Duck release (ms)", 0, 350, float(bassdeamon::defaultPeakDuckReleaseMs), .01f);
     choice("unmask.bands", "UNMASK simultaneous bands", {"1","2","3","4"}, 1);
     continuous("duck.peakHold", "Peak Duck hold (ms)", 0, 100, float(bassdeamon::defaultPeakDuckHoldMs), .01f);
-    continuous("duck.peakMaxCut", "Peak Duck maximum cut (dB)", 0, float(bassdeamon::unlimitedPeakDuckCutDb),
-               float(bassdeamon::defaultPeakDuckMaxCutDb), .1f);
-    continuous("duck.peakRange", "Peak Duck range (%)", 0, 200, float(bassdeamon::defaultPeakDuckRangePercent), .1f);
-    boolean("duck.peakRms", "Peak Duck RMS detector", false);
     return p;
 }
 
@@ -201,8 +198,7 @@ bassdeamon::Settings BassDeamonProcessor::readSettings(bool proposal) const noex
     s.active=value(18)>.5f;
     s.duckPeak=value(75)>.5f; s.duckPeakCeilingDb=value(76);
     s.duckPeakAttackMs=value(77); s.duckPeakReleaseMs=value(78);
-    s.duckPeakHoldMs=value(80); s.duckPeakMaxCutDb=value(81);
-    s.duckPeakRangePercent=value(82); s.duckPeakRms=value(83)>.5f;
+    s.duckPeakHoldMs=value(80);
     s.tube.enabled=value(26)>.5f;s.tube.driveDb=value(27);s.tube.amount=value(28);
     s.tube.sourceHz=value(29);s.tube.colour=value(30);s.tube.autoGain=value(31)>.5f;
     s.tube.gainLock=value(32)>.5f;s.tube.audition=value(33)>.5f; s.tube.oversampling=value(63)>.5f?4:2;
@@ -791,8 +787,7 @@ void BassDeamonProcessor::setStateInformation(const void* data, int bytes) {
             // Schema 14 redesigned Peak Duck (envelope detector, threshold,
             // lookahead): earlier Peak timings and limits do not carry over.
             if(xml->getIntAttribute("schemaVersion",1)<14)
-                for(const char* id:{"duck.peakCeiling","duck.peakAttack","duck.peakRelease","duck.peakHold",
-                                    "duck.peakMaxCut","duck.peakRange","duck.peakRms"}){
+                for(const char* id:{"duck.peakCeiling","duck.peakAttack","duck.peakRelease","duck.peakHold"}){
                     auto* p=parameters.getParameter(id);p->setValueNotifyingHost(p->getDefaultValue());}
             if (xml->getIntAttribute("schemaVersion", 1) < 13) {
                 auto* bands = parameters.getParameter("unmask.bands");
