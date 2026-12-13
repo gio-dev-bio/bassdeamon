@@ -449,25 +449,13 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     duckClassic.onClick=[this] { duckModeAttachment->setValueAsCompleteGesture(0.f); };
     duckPeak.onClick=[this] { duckModeAttachment->setValueAsCompleteGesture(1.f); };
     addKnob("duck.peakCeiling","THRESHOLD"," dBFS",false,{},
-        "Kick level (after Range) that silences the bass. Below it the bass is cut in proportion to the kick.");
+        "The bass is muted while the kick is above this level, and returns once the kick falls 3 dB below it.");
     addKnob("duck.peakAttack","ATTACK"," ms",false,{},
-        "Lookahead: the cut starts this long before the kick and is complete when the kick arrives. 0 ms reacts at the kick.");
+        "Lookahead fade-out: the bass fades out over this time and is silent when the kick arrives (1 ms minimum).");
     addKnob("duck.peakRelease","RELEASE"," ms",false,{},
-        "How quickly the bass returns after Hold (10 ms minimum).");
+        "Fade-in of the bass after Hold (10 ms minimum).");
     addKnob("duck.peakHold","HOLD"," ms",false,{},
-        "Keep the deepest cut this long after the kick falls before starting release.");
-    addKnob("duck.peakRange","RANGE","%",false,{},
-        "Scales the kick sidechain level. Below 100% quieter kicks are ignored, above 100% a quieter kick ducks more.");
-    addSwitch("duck.peakRms","RMS",{},"Detect the kick by average level (RMS) instead of peak, for a smoother response.");
-    auto& peakMaxCut=addKnob("duck.peakMaxCut","MAX CUT"," dB",false,{},
-        "Maximum bass attenuation. FULL allows the entire cut, including mute.");
-    peakMaxCut.slider.textFromValueFunction=[](double value) -> juce::String {
-        return value>=bassdeamon::unlimitedPeakDuckCutDb ? "FULL" : juce::String(value,1)+" dB";
-    };
-    peakMaxCut.slider.valueFromTextFunction=[](const juce::String& text) {
-        return text.trim().equalsIgnoreCase("FULL") ? bassdeamon::unlimitedPeakDuckCutDb : std::abs(text.getDoubleValue());
-    };
-    peakMaxCut.slider.updateText();
+        "Keep the bass muted this long after the kick falls below Threshold.");
     addKnob("duck.attack","ATTACK"," ms",false,{},"Duck attack, 0 to 20 ms.");
     addKnob("duck.release","RELEASE"," ms",false,{},"Duck release in milliseconds.");
     addSwitch("duck.multiband","LOW-BAND",{},"Switch between full-band and low-band ducking.");
@@ -771,9 +759,6 @@ void BassDeamonEditor::layoutMain() {
     duckMiniKnob("duck.peakAttack",534,73);
     duckMiniKnob("duck.peakRelease",617,73);
     duckField("duck.peakHold",{duckFieldX,643,duckFieldWidth,24});
-    duckField("duck.peakMaxCut",{duckFieldX,696,duckFieldWidth,24});
-    duckField("duck.peakRange",{500,734,90,24});
-    place("duck.peakRms",{604,733,64,26});
     place("duck.releaseNote",{classicReleaseX,679,classicTimingWidth,24});
     place("duck.timing",{431,timingReleaseY,138,25});
     duckField("duck.lowHz",{431,timingAttackY,138,25});
@@ -839,9 +824,6 @@ void BassDeamonEditor::refreshDuckControls(bool peakDuck) {
     control("duck.peakAttack")->setVisible(peakDuck);
     control("duck.peakRelease")->setVisible(peakDuck);
     control("duck.peakHold")->setVisible(peakDuck);
-    control("duck.peakMaxCut")->setVisible(peakDuck);
-    control("duck.peakRange")->setVisible(peakDuck);
-    control("duck.peakRms")->setVisible(peakDuck);
     control("duck.amount")->setVisible(!peakDuck && !showDuckAdvanced);
     control("duck.lowHz")->setVisible(!peakDuck && showDuckAdvanced);
     control("duck.attack")->setVisible(!peakDuck);
@@ -1050,14 +1032,14 @@ void BassDeamonEditor::paintConsole(juce::Graphics& g) {
         console::text(g,"BANDS",{955,512,54,22},12,console::muted);
     }
     if (peakDuck) {
-        console::text(g,"RANGE",{432,734,64,24},13,console::cream,juce::Justification::centredRight);
-        console::text(g,"LOOKAHEAD "+juce::String(int(bassdeamon::peakDuckLookaheadMs))+" MS",{676,734,96,24},11,console::amber,
+        console::text(g,"LOOKAHEAD",{duckFieldX,684,duckFieldWidth,16},10,console::amber,juce::Justification::centred);
+        console::text(g,juce::String(int(bassdeamon::peakDuckLookaheadMs))+" MS",{duckFieldX,699,duckFieldWidth,16},10,
+                      console::amber,juce::Justification::centred);
+        console::text(g,"BASS MUTED WHILE THE KICK IS ABOVE THRESHOLD",{420,734,356,24},11,console::muted,
                       juce::Justification::centred);
         g.setColour(console::muted.withAlpha(.55f));
         g.drawLine(697,625,697,723,1.f);
         console::text(g,"HOLD",{duckFieldX,622,duckFieldWidth,19},13,console::cream,
-                      juce::Justification::centred);
-        console::text(g,"MAX CUT",{duckFieldX,675,duckFieldWidth,19},13,console::cream,
                       juce::Justification::centred);
     } else {
         if (control("duck.releaseNote")->isVisible())
