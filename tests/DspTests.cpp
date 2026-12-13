@@ -971,6 +971,58 @@ int main() {
                     "Changing oversampling generated invalid samples");
         }
 
+        // UNMASK OFF: after its fade the filters stop and the bass passes
+        // bit-exact. Turning it back on starts from 0 dB without a click.
+        for (int mode = 0; mode < 3; ++mode)
+            for (auto stereoMode : {UnmaskStereoMode::stereo, UnmaskStereoMode::mid, UnmaskStereoMode::side})
+                for (int focus = 0; focus < 3; ++focus) {
+                    constexpr double sr = 48000;
+                    constexpr int block = 96, total = int(sr * 3.5);
+                    Settings u = bypass();
+                    u.unmaskDirect = mode == 1; u.unmaskBandLimit = mode == 2 ? 2 : 0;
+                    u.unmaskStereoMode = stereoMode;
+                    u.unmaskTrack = focus != 2; u.unmaskHold = focus == 1;
+                    u.unmaskFrequency = 55; u.unmaskAmount = 1;
+                    Engine e; e.prepare(sr);
+                    std::array<float, block> left{}, right{}, kick{};
+                    std::array<double, 2> previous{};
+                    double maxStep = 0, dryStep = 0, reduction = 0;
+                    for (int n = 0; n < total; n += block) {
+                        const double t = n / sr;
+                        u.unmask = t < 1 || t >= 2.5;
+                        for (int i = 0; i < block; ++i) {
+                            const double tt = (n + i) / sr, hit = std::fmod(tt, .5);
+                            left[size_t(i)] = float(.3 * std::sin(2 * pi * 55 * tt));
+                            right[size_t(i)] = float(.7 * left[size_t(i)] + .05 * std::sin(2 * pi * 90 * tt));
+                            kick[size_t(i)] = float(.6 * std::exp(-hit * 25) * std::sin(2 * pi * 55 * tt));
+                        }
+                        const auto dryLeft = left, dryRight = right;
+                        float* io[]{left.data(), right.data()};
+                        const float* key[]{kick.data()};
+                        e.process(io, 2, key, 1, block, u, 120);
+                        if (t >= 1.5 && t < 2.5)
+                            require(left == dryLeft && right == dryRight, "UNMASK OFF is not bit-exact after its fade");
+                        if (t >= 2.5) reduction = std::max(reduction, e.getMeters().unmaskReductionDb);
+                        for (int i = 0; i < block; ++i) {
+                            const std::array<double, 2> out{left[size_t(i)], right[size_t(i)]};
+                            const std::array<double, 2> dry{dryLeft[size_t(i)], dryRight[size_t(i)]};
+                            for (size_t c = 0; c < 2; ++c) {
+                                require(std::isfinite(out[c]), "UNMASK reactivation produced invalid samples");
+                                if (t >= 2.5 && t < 2.6 && n + i > 0) {
+                                    maxStep = std::max(maxStep, std::abs(out[c] - previous[c]));
+                                    const double before = c == 0 ? .3 * std::sin(2 * pi * 55 * ((n + i - 1) / sr))
+                                                                 : 0;
+                                    if (c == 0) dryStep = std::max(dryStep, std::abs(dry[c] - before));
+                                }
+                                previous[c] = out[c];
+                            }
+                        }
+                    }
+                    require(maxStep <= dryStep * 1.5, "UNMASK reactivation clicked");
+                    if (mode < 2 && stereoMode != UnmaskStereoMode::side)
+                        require(reduction > .5, "UNMASK did not cut again after reactivation");
+                }
+        std::cout << "PASS UNMASK OFF stops its filters and reactivates cleanly\n";
 
         // Extreme legal settings stay finite at all supported rates.
         for (double sr : {8000.0, 44100.0, 96000.0, 192000.0}) {

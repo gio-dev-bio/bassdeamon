@@ -11,7 +11,7 @@ Base dell'audit `1e00665`, ramo `gui/vintage-steel-knobs`. Lo stato delle voci �
 ## P1 · Metering e CPU
 
 - [x] **Peak hold di uscita diverso fra mono e stereo.** Il decadimento avviene una volta per canale. Un secondo dopo lo stesso impulso il test ha misurato circa −29 dB in mono e −58 dB in stereo. Usare il massimo fra i canali e applicare il decadimento una volta per campione.
-- [ ] **Unmask continua a elaborare anche in OFF.** Dopo il fade di spegnimento saltare il percorso dei filtri audio. Misurare separatamente il costo dei detector e mantenere il lavoro necessario ad Auto Focus o Hold Focus. Verificare riattivazione, silenzio, stereo/Mid/Side e assenza di scatti. Quantificare il risparmio prima di cambiare altre parti del DSP.
+- [x] **Unmask continua a elaborare anche in OFF.** Dopo il fade di spegnimento saltare il percorso dei filtri audio. Misurare separatamente il costo dei detector e mantenere il lavoro necessario ad Auto Focus o Hold Focus. Verificare riattivazione, silenzio, stereo/Mid/Side e assenza di scatti. Quantificare il risparmio prima di cambiare altre parti del DSP.
 - [ ] **Profilo CPU per modulo.** Misurare su Intel e Apple Silicon a 44,1 e 48 kHz con buffer da 64, 128 e 256 campioni. Registrare mediana e p99 del tempo per blocco, ogni modulo da solo, catena completa, moduli OFF e bypass. Verificare l'impatto di Analyzer e Scope aperti e chiusi a più refresh rate.
 
 ## P2 · Migliorie audio da validare
@@ -43,3 +43,11 @@ L'audit di base aveva superato 717 casi di segnale e 24 transizioni. I 90 casi d
 - Nel test Dry → Wet il calo nei primi 200 ms è rientrato da −7,81 dB a circa 0 dB. Unmask Delta mantiene i 10 dB di Duck a monte.
 - Correzione del cambio oversampling 4× → 2× verificata con buffer da 64 e 4096, con differenza esattamente zero. Il peak hold dopo un secondo misura −28,95 dB in entrambi i layout.
 - Dieci suite locali superate. I WAV reali a 44,1 kHz producono output identico con buffer da 64 e 256, sia in Full-Band sia nel nuovo Low-Band a 110 Hz.
+
+## Unmask OFF · risparmio CPU
+
+- Dopo il fade di spegnimento (mix sotto 1e-6) i filtri audio di Unmask, i detector delle bande superiori e il banco detector del basso si fermano e tornano a 0 dB con storia azzerata. Con Auto Focus attivo restano in funzione solo i detector letti da Auto Focus (kick, focus del basso, fondamentale appresa). Con Auto Focus spento o Hold Focus si fermano anche questi.
+- Alla riattivazione i tagli ripartono da 0 dB con l'attack impostato, come dopo `prepare()`. Prima riprendevano lo stato congelato al momento dello spegnimento.
+- CPU misurata in un container Linux (stereo, 48 kHz, buffer 128, Glue OFF, mediana di 5 prove da 18 s). Unmask OFF Legacy con Auto Focus: da 1,95% a 1,24% di un core (−37%). Direct: da 1,94% a 1,20%. Auto Focus spento: da 1,75% a 0,63% (−64%). Adaptive invariato (0,69%), Unmask ON invariato. Da ripetere su Intel e Apple Silicon nel profilo per modulo.
+- Confronto campione per campione con la versione precedente su 27 combinazioni (Legacy/Direct/Adaptive × Stereo/Mid/Side × Auto Focus/Hold/Manuale), con passaggi ON/OFF, OFF dentro il fade e silenzio. Prima fase ON identica, fasi OFF con scarto massimo 1,2e−7, nessun campione non finito. Alla riattivazione il picco sopra 2 kHz varia al massimo di +0,03 dB: nessuno scatto.
+- Nuovo test in `dsp_contracts`: OFF bit-exact dopo il fade, riattivazione senza scatti e taglio di nuovo attivo. Il test fallisce sulla versione precedente.
