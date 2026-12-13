@@ -7,6 +7,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 using bassdeamon::Engine;
 using bassdeamon::Settings;
@@ -23,146 +24,205 @@ std::complex<double> noiseBin(const std::vector<float>& samples, int rate, doubl
     return component;
 }
 
+// Peak Duck: kick envelope -> gain 1 - level*Range/Threshold, with the
+// attack taken from a fixed lookahead that delays every path equally.
 void verifyPeakDuck() {
-    constexpr double ceilingDb=-6;
-    const double ceiling=bassdeamon::gain(ceilingDb);
-    Settings settings;
-    settings.glue=settings.unmask=false;
-    settings.duck=settings.duckPeak=true;
-    const auto newDefaults=settings;
-    if (settings.duckPeakAttackMs!=3 || settings.duckPeakReleaseMs!=25 ||
-        settings.duckPeakHoldMs!=25 || settings.duckPeakMaxCutDb!=4 || settings.duckPeakCeilingDb!=-3)
+    Settings defaults;
+    if (defaults.duckPeakAttackMs!=5 || defaults.duckPeakReleaseMs!=60 || defaults.duckPeakHoldMs!=20 ||
+        defaults.duckPeakMaxCutDb!=12 || defaults.duckPeakCeilingDb!=0 || defaults.duckPeakRangePercent!=100 ||
+        defaults.duckPeakRms)
         throw std::runtime_error("Incorrect default Peak Duck settings");
-    settings.duckPeakCeilingDb=ceilingDb;
-    settings.duckPeakAttackMs=settings.duckPeakReleaseMs=settings.duckPeakHoldMs=0;
-    settings.duckPeakMaxCutDb=bassdeamon::unlimitedPeakDuckCutDb;
-    // The classic Duck controls are independent of the peak limit.
-    settings.duckAmountDb=0;
-    settings.duckMultiband=true;
+    Settings base=defaults;
+    base.glue=base.unmask=false;
+    base.duck=base.duckPeak=true;
+    // The classic Duck controls are independent of Peak Duck.
+    base.duckAmountDb=0;
+    base.duckMultiband=true;
 
     for (const int rate : {44100,48000,96000,192000}) {
-        const auto process = [&](Signal bass,const auto* keyLeft,const auto* keyRight,int channels,int block) {
+        const int latency=int(std::round(bassdeamon::peakDuckLookaheadMs*.001*rate));
+        const auto process=[&](Signal bass,const std::vector<float>* keyLeft,const std::vector<float>* keyRight,
+                               int channels,int block,const Settings& settings) {
             Engine engine;
-            engine.prepare(rate);
+            engine.prepare(rate,bassdeamon::peakDuckLookaheadMs);
+            if (engine.latencySamples()!=latency) throw std::runtime_error("Peak Duck reports the wrong latency");
             for (size_t start=0;start<bass.l.size();start+=size_t(block)) {
                 float* output[]{bass.l.data()+start,bass.r.data()+start};
                 const float* key[]{keyLeft?keyLeft->data()+start:nullptr,keyRight?keyRight->data()+start:nullptr};
                 engine.process(output,channels,keyLeft?key:nullptr,keyLeft?(keyRight?2:1):0,
                     int(std::min(size_t(block),bass.l.size()-start)),settings,120);
             }
+            // Compensate the declared latency, as the host does.
+            for (auto* channel : {&bass.l,&bass.r}) {
+                channel->erase(channel->begin(),channel->begin()+latency);
+                channel->resize(channel->size()+size_t(latency),0.f);
+            }
             return bass;
         };
+        const auto valid=[&](size_t size){ return size-size_t(latency); };
+
+        // Without a sidechain the bass is only delayed, bit for bit.
         for (const std::string name : {"bass_saw","multitone","white","independent"}) {
-            auto bass=makeSignal(name,rate,4096);
-            auto keys=makeSignal("kick_bass",rate,4096);
-            for (auto& x : bass.l) x*=.55f;
-            for (auto& x : bass.r) x*=.8f;
+            const auto bass=makeSignal(name,rate,4096);
+            const auto keys=makeSignal("kick_bass",rate,4096);
             std::vector<float> rightKey(keys.k.size());
             for (size_t i=0;i<rightKey.size();++i) rightKey[i]=-keys.k[i]*.65f;
-            const auto mono=process(bass,&keys.k,&rightKey,1,127);
-            const auto stereo=process(bass,&keys.k,&rightKey,2,127);
-            const auto partitioned=process(bass,&keys.k,&rightKey,2,19);
-            const auto dry=process(bass,static_cast<const std::vector<float>*>(nullptr),&rightKey,2,63);
-            if (stereo.l!=partitioned.l || stereo.r!=partitioned.r || dry.l!=bass.l || dry.r!=bass.r)
-                throw std::runtime_error("Peak Duck depends on host block size or changes the bass without a sidechain");
-
-            for (size_t i=0;i<bass.l.size();++i) {
-                const double bassLeft=std::abs(bass.l[i]),bassRight=std::abs(bass.r[i]);
-                const double leftKey=std::abs(keys.k[i]),right=std::abs(rightKey[i]);
-                const double allowedLeft=std::max(ceiling,bassLeft),allowedRight=std::max(ceiling,bassRight);
-                const double leftRoom=std::max(0.,allowedLeft-leftKey);
-                const double rightRoom=std::max(0.,allowedRight-right);
-                const double leftGain=bassLeft>leftRoom?leftRoom/bassLeft:1.;
-                const double rightGain=bassRight>rightRoom?rightRoom/bassRight:1.;
-                const double wanted=std::min(leftGain,rightGain);
-                const double expectedMono=std::copysign(std::min(bassLeft,
-                    std::max(0.,allowedLeft-std::max(leftKey,right))),bass.l[i]);
-                if (std::abs(stereo.l[i]-wanted*bass.l[i])>1e-7 ||
-                    std::abs(stereo.r[i]-wanted*bass.r[i])>1e-7 ||
-                    std::abs(mono.l[i]-expectedMono)>1e-7)
-                    throw std::runtime_error("Peak Duck did not reserve the expected sample headroom");
-            }
+            const auto stereo=process(bass,&keys.k,&rightKey,2,127,base);
+            const auto partitioned=process(bass,&keys.k,&rightKey,2,19,base);
+            const auto large=process(bass,&keys.k,&rightKey,2,1000,base);
+            const auto dry=process(bass,nullptr,&rightKey,2,63,base);
+            if (stereo.l!=partitioned.l || stereo.r!=partitioned.r || stereo.l!=large.l)
+                throw std::runtime_error("Peak Duck depends on host block size");
+            for (size_t i=0;i<valid(bass.l.size());++i)
+                if (dry.l[i]!=bass.l[i] || dry.r[i]!=bass.r[i])
+                    throw std::runtime_error("Peak Duck changes the bass without a sidechain");
         }
-        const int hitSamples=rate*20/1000;
-        const int totalSamples=rate*100/1000;
-        Signal step{std::vector<float>(totalSamples,.25f),
-                    std::vector<float>(totalSamples,-.125f),std::vector<float>(totalSamples)};
-        std::fill_n(step.k.begin(),hitSamples,.75f);
-        for (const auto& [attackMs,releaseMs] : std::array<std::pair<double,double>,4>{{{0,5},{4,0},{0,16},{4,16}}}) {
+
+        // A constant key settles at 1 - level*Range/Threshold, clamped by Max Cut.
+        const int total=rate*500/1000, hit=rate*100/1000, hitEnd=rate*130/1000;
+        Signal step{std::vector<float>(size_t(total),.25f),std::vector<float>(size_t(total),-.125f),
+                    std::vector<float>(size_t(total))};
+        std::fill(step.k.begin()+hit,step.k.begin()+hitEnd,.5f);
+        const auto gainAt=[&](const Signal& wet,int i){ return wet.l[size_t(i)]/.25; };
+        for (const auto& [thresholdDb,rangePercent,maxCut,expected] : std::array<std::tuple<double,double,double,double>,4>{{
+                 {0,100,60,.5},{0,50,60,.75},{-3,100,60,1-.5/bassdeamon::gain(-3)},{0,100,3,bassdeamon::gain(-3)}}}) {
+            Settings settings=base;
+            settings.duckPeakCeilingDb=thresholdDb;
+            settings.duckPeakRangePercent=rangePercent;
+            settings.duckPeakMaxCutDb=maxCut;
+            const auto wet=process(step,&step.k,&step.k,2,31,settings);
+            const double measured=gainAt(wet,hitEnd-1);
+            if (std::abs(measured-expected)>1e-6 || std::abs(wet.r[size_t(hitEnd-1)]+.125*expected)>1e-6)
+                throw std::runtime_error("Peak Duck static gain differs from 1 - level/threshold");
+        }
+
+        // Range compensates the sidechain send level.
+        {
+            const auto keys=makeSignal("kick_bass",rate,rate);
+            auto quiet=keys.k;
+            for (auto& x : quiet) x*=.25f;
+            const auto bass=makeSignal("tone80",rate,rate);
+            Settings loud=base, soft=base;
+            soft.duckPeakRangePercent=4*base.duckPeakRangePercent*.5;
+            loud.duckPeakRangePercent=base.duckPeakRangePercent*.5;
+            const auto a=process(bass,&keys.k,&keys.k,2,127,loud);
+            const auto b=process(bass,&quiet,&quiet,2,127,soft);
+            double error=0;
+            for (size_t i=0;i<valid(a.l.size());++i) error=std::max(error,double(std::abs(a.l[i]-b.l[i])));
+            if (error>1e-6) throw std::runtime_error("Peak Duck Range does not compensate the sidechain level");
+        }
+
+        // Attack is lookahead: a linear ramp that completes when the kick arrives.
+        for (const double attackMs : {0.,2.,5.,10.}) {
+            Settings settings=base;
             settings.duckPeakAttackMs=attackMs;
-            settings.duckPeakReleaseMs=releaseMs;
-            const auto wet=process(step,&step.k,&step.k,2,31);
-            const auto partitioned=process(step,&step.k,&step.k,2,511);
-            if (wet.l!=partitioned.l || wet.r!=partitioned.r)
-                throw std::runtime_error("Timed Peak Duck depends on host block size");
-            const double lastHitGain=attackMs>0 ? std::exp(-hitSamples/(.001*attackMs*rate)) : 0.;
-            for (int i=0;i<totalSamples;++i) {
-                const double expected=i<hitSamples
-                    ? (attackMs>0 ? std::exp(-(i+1)/(.001*attackMs*rate)) : 0.)
-                    : (releaseMs>0 ? 1.+(lastHitGain-1.)*std::exp(-(i-hitSamples+1)/(.001*releaseMs*rate)) : 1.);
-                if (std::abs(wet.l[i]-.25*expected)>3e-8 || std::abs(wet.r[i]+.125*expected)>3e-8)
-                    throw std::runtime_error("Peak Duck attack or release has the wrong sample timing");
+            settings.duckPeakMaxCutDb=bassdeamon::unlimitedPeakDuckCutDb;
+            const auto wet=process(step,&step.k,&step.k,2,31,settings);
+            const int attack=int(std::round(attackMs*.001*rate));
+            if (gainAt(wet,hit-attack-1)!=1. || std::abs(gainAt(wet,hit)-.5)>1e-6)
+                throw std::runtime_error("Peak Duck lookahead does not complete the cut at the kick");
+            for (int i=hit-attack;i<hit;++i) {
+                const double expected=1-.5*double(i-hit+attack+1)/(attack+1);
+                if (std::abs(gainAt(wet,i)-expected)>1e-6)
+                    throw std::runtime_error("Peak Duck lookahead ramp is not linear");
             }
         }
-        settings.duckPeakAttackMs=0;
-        Engine engine;
-        engine.prepare(rate);
-        float bass=.25f, kick=.75f;
-        float* output[]{&bass};
-        const float* key[]{&kick};
-        engine.process(output,1,key,1,1,settings);
-        if (bass!=0) throw std::runtime_error("Peak Duck attack still ramps when set to zero");
-        bass=.25f;
-        engine.process(output,1,nullptr,0,1,settings);
-        if (bass!=.25f) throw std::runtime_error("Peak Duck held reduction after removing the sidechain bus");
-        settings.duckPeakReleaseMs=0;
 
-        const auto old=settings;
-        settings=newDefaults;
-        settings.duckPeakAttackMs=0;
-        const auto held=process(step,&step.k,&step.k,2,31);
-        const auto heldPartitioned=process(step,&step.k,&step.k,2,511);
-        if (held.l!=heldPartitioned.l || held.r!=heldPartitioned.r)
-            throw std::runtime_error("Peak Duck Hold depends on host block size");
-        const int holdSamples=int(std::round(settings.duckPeakHoldMs*.001*rate));
-        const double cutFloor=bassdeamon::gain(-settings.duckPeakMaxCutDb);
-        for (int i=0;i<totalSamples;++i) {
-            const double recovered=i<hitSamples+holdSamples ? cutFloor
-                : 1.+(cutFloor-1.)*std::exp(-(i-hitSamples-holdSamples+1)/(.001*settings.duckPeakReleaseMs*rate));
-            if (std::abs(held.l[i]-.25*recovered)>3e-8 || std::abs(held.r[i]+.125*recovered)>3e-8)
-                throw std::runtime_error("Peak Duck Hold, Max Cut or linked release differed from the expected envelope");
-        }
-        if (rate==44100) {
-            Signal steady;
-            steady.l.resize(2*rate);steady.r.resize(2*rate);steady.k.resize(2*rate);
-            for (int n=0;n<2*rate;++n) {
-                steady.l[n]=steady.r[n]=float(bassdeamon::gain(-8)*std::sin(2*pi*55*n/rate));
-                steady.k[n]=float(bassdeamon::gain(-4)*std::sin(2*pi*60*n/rate));
+        // Hold, then release, after the kick has gone.
+        {
+            Settings settings=base;
+            settings.duckPeakMaxCutDb=bassdeamon::unlimitedPeakDuckCutDb;
+            const auto wet=process(step,&step.k,&step.k,2,31,settings);
+            const int hold=int(std::round(settings.duckPeakHoldMs*.001*rate));
+            const int bridge=int(std::round(bassdeamon::peakDuckCrestBridgeMs*.001*rate));
+            for (int i=hit;i<hitEnd+bridge+hold;++i)
+                if (std::abs(gainAt(wet,i)-.5)>1e-6) throw std::runtime_error("Peak Duck Hold released early");
+            double previous=0;
+            for (int i=hitEnd+bridge+hold;i<total-latency;++i) {
+                if (gainAt(wet,i)<previous-1e-9) throw std::runtime_error("Peak Duck release is not monotonic");
+                previous=gainAt(wet,i);
             }
-            settings=old;settings.duckPeakReleaseMs=5;
-            const auto prior=process(steady,&steady.k,&steady.k,2,127);
-            settings=newDefaults;
-            const auto current=process(steady,&steady.k,&steady.k,2,127);
-            const auto residual=[&](const auto& samples) {
-                double s=0,c=0,total=0;
-                for (int n=rate;n<2*rate;++n) {
-                    const double x=samples[n], angle=2*pi*55*n/rate;
-                    s+=x*std::sin(angle);c+=x*std::cos(angle);total+=x*x;
-                }
-                const double fundamental=2*(s*s+c*c)/rate;
-                return std::sqrt(std::max(0.,total-fundamental)/fundamental);
-            };
-            const auto oldResidue=residual(prior.l), currentResidue=residual(current.l);
-            if (oldResidue<.5 || currentResidue>.02)
-                throw std::runtime_error("Peak Duck settings did not suppress the sustained-key intermodulation");
-            std::cout<<"PASS Peak Duck sustained 55 / 60 Hz residual: "
-                     <<100*oldResidue<<"% -> "<<100*currentResidue<<"%\n";
+            if (previous<.95) throw std::runtime_error("Peak Duck did not release");
         }
-        settings=old;
+
+        // The sidechain bus removed mid-cut: the bass returns without a held cut.
+        {
+            Engine engine;
+            engine.prepare(rate,bassdeamon::peakDuckLookaheadMs);
+            std::vector<float> bass(size_t(4*latency),.25f), key(bass.size(),.75f);
+            float* output[]{bass.data()};
+            const float* reference[]{key.data()};
+            engine.process(output,1,reference,1,2*latency,base);
+            float* rest[]{bass.data()+2*latency};
+            engine.process(rest,1,nullptr,0,2*latency,base);
+            if (bass.back()!=.25f) throw std::runtime_error("Peak Duck held reduction after removing the sidechain bus");
+        }
     }
-    std::cout<<"PASS Peak Duck Hold and Max Cut timing from 44.1 to 192 kHz\n";
-    std::cout<<"PASS Peak Duck broadband and tonal headroom, mono/stereo linking and block invariance\n";
-    std::cout<<"PASS Peak Duck Attack and Release timing from 44.1 to 192 kHz, immediate bypass without sidechain\n";
+    std::cout<<"PASS Peak Duck latency, block invariance and dry path without sidechain from 44.1 to 192 kHz\n";
+    std::cout<<"PASS Peak Duck static gain, Range compensation, lookahead ramp, Hold and Release\n";
+
+    // No audio-rate gain modulation: sustained 55 Hz bass under a 60 Hz key,
+    // and a 45 Hz bass under a kick with a 3 kHz click, for every timing.
+    const int rate=48000;
+    const auto residual=[&](const std::vector<float>& samples,double frequency,int first,int count) {
+        double s=0,c=0,total=0;
+        for (int n=first;n<first+count;++n) {
+            const double x=samples[size_t(n)], angle=2*pi*frequency*n/rate;
+            s+=x*std::sin(angle);c+=x*std::cos(angle);total+=x*x;
+        }
+        const double fundamental=2*(s*s+c*c)/count;
+        return std::sqrt(std::max(0.,total-fundamental)/fundamental);
+    };
+    double worstSteady=0, worstHit=0;
+    for (const double attack : {0.,5.,10.}) for (const double hold : {0.,20.,100.}) for (const double release : {0.,60.,350.})
+    for (const bool rms : {false,true}) {
+        Settings settings=base;
+        settings.duckPeakAttackMs=attack;settings.duckPeakHoldMs=hold;settings.duckPeakReleaseMs=release;
+        settings.duckPeakRms=rms;settings.duckPeakMaxCutDb=bassdeamon::unlimitedPeakDuckCutDb;
+        settings.duckPeakCeilingDb=0;
+        Engine engine;
+        engine.prepare(rate,bassdeamon::peakDuckLookaheadMs);
+        std::vector<float> steady(static_cast<size_t>(rate)), key(steady.size()), hitBass(steady.size()), kick(steady.size());
+        for (int n=0;n<rate;++n) {
+            const double t=double(n)/rate;
+            steady[size_t(n)]=float(bassdeamon::gain(-8)*std::sin(2*pi*55*t));
+            key[size_t(n)]=float(bassdeamon::gain(-12)*std::sin(2*pi*60*t));
+            hitBass[size_t(n)]=float(.5*std::sin(2*pi*45*t));
+            const double tk=std::fmod(t,.5), phase=2*pi*(50*tk+70*.03*(1-std::exp(-tk/.03)));
+            kick[size_t(n)]=float(.5*(std::exp(-tk/.12)*std::sin(phase)+.6*std::exp(-tk/.004)*std::sin(2*pi*3000*tk)));
+        }
+        for (int start=0;start<rate;start+=128) {
+            float* output[]{steady.data()+start};
+            const float* reference[]{key.data()+start};
+            engine.process(output,1,reference,1,128,settings);
+        }
+        worstSteady=std::max(worstSteady,residual(steady,55,rate/2,rate/2));
+        Engine second;
+        second.prepare(rate,bassdeamon::peakDuckLookaheadMs);
+        for (int start=0;start<rate;start+=128) {
+            float* output[]{hitBass.data()+start};
+            const float* reference[]{kick.data()+start};
+            second.process(output,1,reference,1,128,settings);
+        }
+        // Harmonics of the bass over the 100 ms after the second kick. A
+        // smooth cut only adds sidebands close to 45 Hz, not harmonics.
+        const int first=rate/2+second.latencySamples(), count=rate/10;
+        const auto component=[&](double frequency) {
+            std::complex<double> sum{};
+            for (int n=0;n<count;++n) {
+                const double window=.5-.5*std::cos(2*pi*n/(count-1)), angle=-2*pi*frequency*n/rate;
+                sum+=window*double(hitBass[size_t(first+n)])*std::complex<double>(std::cos(angle),std::sin(angle));
+            }
+            return std::norm(sum);
+        };
+        double harmonics=0;
+        for (int h=2;h<=8;++h) harmonics+=component(45.*h);
+        worstHit=std::max(worstHit,std::sqrt(harmonics/component(45)));
+    }
+    if (worstSteady>.01 || worstHit>.01)
+        throw std::runtime_error("Peak Duck modulates the bass at audio rate");
+    std::cout<<"PASS Peak Duck distortion over all timings: sustained key "<<100*worstSteady
+             <<"%, kick hit "<<100*worstHit<<"%\n";
 }
 
 void calibrateWithWhiteNoise() {

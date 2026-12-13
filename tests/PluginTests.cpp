@@ -38,11 +38,14 @@ int main(int argc, char** argv) {
         layout.inputBuses.set(1, juce::AudioChannelSet::disabled());
         require(p.setBusesLayout(layout), "Mono layout rejected");
         set(p, "glue.on", 0); set(p, "unmask.on", 0);
-        p.prepareToPlay(48000, 256);
-        juce::AudioBuffer<float> bass(1, 256); juce::MidiBuffer midi;
-        for (int i = 0; i < 256; ++i) bass.setSample(0, i, 0.125f);
+        p.prepareToPlay(48000, 1024);
+        // Only the Peak Duck lookahead delay separates output and input.
+        const int latency = p.getLatencySamples();
+        require(latency == int(std::round(bassdeamon::peakDuckLookaheadMs * 48)), "Wrong declared latency");
+        juce::AudioBuffer<float> bass(1, 1024); juce::MidiBuffer midi;
+        for (int i = 0; i < 1024; ++i) bass.setSample(0, i, 0.125f);
         guardedProcess(p, bass, midi);
-        for (int i = 0; i < 256; ++i) require(bass.getSample(0,i) == 0.125f, "Plugin bypass not unity");
+        for (int i = 0; i < 1024; ++i) require(bass.getSample(0,i) == (i < latency ? 0.f : 0.125f), "Plugin bypass not unity");
         set(p, "phase.delay", 2.25f); set(p, "phase.invert", 1); set(p, "unmask.agcLock", 1);
         set(p, "unmask.hold", 1); set(p, "unmask.width", 0.75f);
         set(p, "duck.amount", 18);
@@ -173,6 +176,9 @@ int main(int argc, char** argv) {
         clock.sample = 0;
         glue->setPlayHead(&clock);
         glue->prepareToPlay(44100, 128);
+        // Compare each output sample with the input it was delayed from.
+        const int glueLatency = glue->getLatencySamples();
+        std::vector<float> sentInput;
         const auto measureGlue = [&](double amplitude, int blocks) {
             double peakReduction = 0;
             std::array<float, 128> input{};
@@ -180,7 +186,9 @@ int main(int argc, char** argv) {
                 for (int n = 0; n < 128; ++n) {
                     const double time = (block * 128 + n) / 44100.0;
                     const float value = static_cast<float>(amplitude * std::sin(2 * bassdeamon::pi * 55 * time));
-                    input[static_cast<size_t>(n)] = value;
+                    sentInput.push_back(value);
+                    input[static_cast<size_t>(n)] = sentInput.size() > size_t(glueLatency)
+                        ? sentInput[sentInput.size() - 1 - size_t(glueLatency)] : 0.f;
                     seekBuffer.setSample(0, n, value);
                     seekBuffer.setSample(1, n, -value);
                 }
@@ -209,13 +217,16 @@ int main(int argc, char** argv) {
         std::cout << "PASS plugin GLUE first phrase / silence / seek / stereo meter\n";
 
         BassDeamonProcessor neutral;
-        neutral.prepareToPlay(44100,128);
+        neutral.prepareToPlay(44100,1024);
         set(neutral,"glue.on",0);set(neutral,"unmask.on",0);set(neutral,"phase.on",1);
         set(neutral,"phase.angle",0);
-        for (int n=0;n<128;++n) seekBuffer.setSample(0,n,float(.3*std::sin(.017*n)));
-        const auto dry=seekBuffer;
-        guardedProcess(neutral,seekBuffer,midi);
-        require(std::memcmp(dry.getReadPointer(0),seekBuffer.getReadPointer(0),128*sizeof(float))==0,
+        juce::AudioBuffer<float> neutralBuffer(2,1024);neutralBuffer.clear();
+        for (int n=0;n<1024;++n) neutralBuffer.setSample(0,n,float(.3*std::sin(.017*n)));
+        const auto dry=neutralBuffer;
+        guardedProcess(neutral,neutralBuffer,midi);
+        const int neutralLatency=neutral.getLatencySamples();
+        require(std::memcmp(dry.getReadPointer(0),neutralBuffer.getReadPointer(0)+neutralLatency,
+                            size_t(1024-neutralLatency)*sizeof(float))==0,
                 "Host rounding activated an all-pass at nominal zero degrees");
         std::cout << "PASS plugin layouts / routing / state / A-B / legacy migration\n";
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

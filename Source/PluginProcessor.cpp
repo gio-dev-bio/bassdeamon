@@ -3,7 +3,7 @@
 #include <optional>
 
 namespace {
-constexpr std::array<const char*, 82> ids{
+constexpr std::array<const char*, 84> ids{
     "glue.on", "glue.amount", "glue.lock", "phase.on", "phase.invert", "phase.delay",
     "phase.rotate", "phase.frequency", "unmask.on", "unmask.amount", "unmask.delta",
     "glue.agc", "glue.agcLock", "phase.agc", "phase.agcLock", "unmask.agc", "unmask.agcLock",
@@ -13,7 +13,7 @@ constexpr std::array<const char*, 82> ids{
     "glue.timing","glue.attackMs","glue.releaseMs","glue.attackNote","glue.releaseNote",
     "unmask.timing","unmask.attackNote","unmask.releaseNote","view.range","view.hold",
     "view.spectrum","view.minHz","view.maxHz","unmask.attenuation","unmask.controlDb","unmask.stereoMode","unmask.focusMinHz","unmask.focusMaxHz","kickEq.on","kickEq.frequency","kickEq.cut","subMono.on","subMono.hz","duck.on","duck.amount","duck.attack","duck.release","duck.timing","duck.releaseNote","tube.oversampling","duck.multiband","duck.body","duck.punch","duck.click","phase.angle","duck.lowHz","balance.trim","balance.lowHz","balance.splitHz","balance.highHz","unmask.kickReferenceHz",
-    "duck.peak","duck.peakCeiling","duck.peakAttack","duck.peakRelease","unmask.bands","duck.peakHold","duck.peakMaxCut"};
+    "duck.peak","duck.peakCeiling","duck.peakAttack","duck.peakRelease","unmask.bands","duck.peakHold","duck.peakMaxCut","duck.peakRange","duck.peakRms"};
 }
 
 BassDeamonProcessor::BassDeamonProcessor()
@@ -125,13 +125,16 @@ juce::AudioProcessorValueTreeState::ParameterLayout BassDeamonProcessor::layout(
     continuous("balance.splitHz","Balance split (Hz)",40,150,70);
     continuous("balance.highHz","Balance high edge (Hz)",80,300,150);
     boolean("duck.peak", "Peak Duck", true);
-    continuous("duck.peakCeiling", "Peak Duck ceiling (dBFS)", -36, 0, float(bassdeamon::defaultPeakDuckCeilingDb));
-    continuous("duck.peakAttack", "Peak Duck attack (ms)", 0, 20, float(bassdeamon::defaultPeakDuckAttackMs), .01f);
+    continuous("duck.peakCeiling", "Peak Duck threshold (dBFS)", -36, 0, float(bassdeamon::defaultPeakDuckCeilingDb));
+    continuous("duck.peakAttack", "Peak Duck attack/lookahead (ms)", 0, float(bassdeamon::peakDuckLookaheadMs),
+               float(bassdeamon::defaultPeakDuckAttackMs), .01f);
     continuous("duck.peakRelease", "Peak Duck release (ms)", 0, 350, float(bassdeamon::defaultPeakDuckReleaseMs), .01f);
     choice("unmask.bands", "UNMASK simultaneous bands", {"1","2","3","4"}, 1);
     continuous("duck.peakHold", "Peak Duck hold (ms)", 0, 100, float(bassdeamon::defaultPeakDuckHoldMs), .01f);
     continuous("duck.peakMaxCut", "Peak Duck maximum cut (dB)", 0, float(bassdeamon::unlimitedPeakDuckCutDb),
                float(bassdeamon::defaultPeakDuckMaxCutDb), .1f);
+    continuous("duck.peakRange", "Peak Duck range (%)", 0, 200, float(bassdeamon::defaultPeakDuckRangePercent), .1f);
+    boolean("duck.peakRms", "Peak Duck RMS detector", false);
     return p;
 }
 
@@ -141,7 +144,7 @@ void BassDeamonProcessor::prepareToPlay(double sr, int maximumBlock) {
     setRateAndBufferSizeDetails(sr,maximumBlock);
     cpuLoad.reset(sr,std::max(1,maximumBlock));
     cancelAutoMix();
-    engine.prepare(sr); setLatencySamples(0);
+    engine.prepare(sr, bassdeamon::peakDuckLookaheadMs); setLatencySamples(engine.latencySamples());
     duckReduction.store(0);
     duckMeterPeak.store(0);
     invalidatePhaseCheck();
@@ -199,6 +202,7 @@ bassdeamon::Settings BassDeamonProcessor::readSettings(bool proposal) const noex
     s.duckPeak=value(75)>.5f; s.duckPeakCeilingDb=value(76);
     s.duckPeakAttackMs=value(77); s.duckPeakReleaseMs=value(78);
     s.duckPeakHoldMs=value(80); s.duckPeakMaxCutDb=value(81);
+    s.duckPeakRangePercent=value(82); s.duckPeakRms=value(83)>.5f;
     s.tube.enabled=value(26)>.5f;s.tube.driveDb=value(27);s.tube.amount=value(28);
     s.tube.sourceHz=value(29);s.tube.colour=value(30);s.tube.autoGain=value(31)>.5f;
     s.tube.gainLock=value(32)>.5f;s.tube.audition=value(33)>.5f; s.tube.oversampling=value(63)>.5f?4:2;
@@ -352,10 +356,14 @@ void BassDeamonProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                            phaseScope?phaseTap.data():nullptr,normalOutput?&unmaskPeak:nullptr);
             peakDuckReduction=std::max(peakDuckReduction,float(engine.getMeters().duckPeakReductionDb));
             const bool wetOutput = wetAtStart && engine.hasWetOutput();
+            // PRE and kick are read after the lookahead delay, aligned with POST.
+            const bool delayed=engine.latencySamples()>0;
             for(int n=0;n<count;++n){bassdeamon::AnalysisFrame frame;
                 for(int c=0;c<2;++c){const int source=std::min(c,channels-1);
-                    frame.pre[size_t(c)]=before[size_t(source)][size_t(n)];frame.post[size_t(c)]=output[source][n];
-                    if(sideChannels>0)frame.kick[size_t(c)]=reference[std::min(c,sideChannels-1)][n];}
+                    frame.pre[size_t(c)]=delayed?engine.delayedDry(source)[n]:before[size_t(source)][size_t(n)];
+                    frame.post[size_t(c)]=output[source][n];
+                    if(sideChannels>0){const int key=std::min(c,sideChannels-1);
+                        frame.kick[size_t(c)]=delayed?engine.delayedKick(key)[n]:reference[key][n];}}
                 frame.phaseValid=phaseScope;
                 frame.phaseRevision=visualRevision;
                 frame.wetOutput=wetOutput;
@@ -392,8 +400,18 @@ void BassDeamonProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     wasLearning = engine.learning(); publishMeters();
     if (hostBypassed.load(std::memory_order_relaxed)) hostBypassed.store(false,std::memory_order_release);
 }
-void BassDeamonProcessor::processBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer& midi) {
+void BassDeamonProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) {
     midi.clear();
+    {
+        // The bypassed bass keeps the declared lookahead latency.
+        auto bass = getBusBuffer(buffer, false, 0);
+        auto side = getBusBuffer(buffer, true, 1);
+        const float* kick[2]{};
+        const int sideChannels = std::min(side.getNumChannels(), 2);
+        for (int c = 0; c < sideChannels; ++c) kick[c] = side.getReadPointer(c);
+        engine.processBypassed(bass.getArrayOfWritePointers(), bass.getNumChannels(),
+                               sideChannels > 0 ? kick : nullptr, sideChannels, bass.getNumSamples());
+    }
     if (wasBypassed) return;
     wasBypassed=true;
     analysisInterrupted=true;
@@ -408,7 +426,7 @@ void BassDeamonProcessor::processBlockBypassed(juce::AudioBuffer<float>&, juce::
     duckMeterPeak.store(0);
     glueReduction.store(0);
     unmaskReduction.store(0);
-    // Matching input/output layouts: the host-bypassed bass is bit-identical.
+    // Matching input/output layouts: the host-bypassed bass is bit-identical, delayed by the latency.
 }
 void BassDeamonProcessor::discardKickEqLearn() noexcept {
     kickEqLearnRequested.store(false);
@@ -679,7 +697,7 @@ void BassDeamonProcessor::applyAutoMix() {
 }
 
 void BassDeamonProcessor::getStateInformation(juce::MemoryBlock& dest) {
-    auto state = parameters.copyState(); state.setProperty("schemaVersion", 13, nullptr);
+    auto state = parameters.copyState(); state.setProperty("schemaVersion", 14, nullptr);
     state.setProperty("phaseReferenceHz",phaseReferenceHz.load(),nullptr);
     state.setProperty("phaseProcessingReferenceHz",phaseProcessingReferenceHz.load(),nullptr);
     state.setProperty("phaseReferenceAutomatic",phaseReferenceAutomatic.load(),nullptr);
@@ -698,7 +716,7 @@ void BassDeamonProcessor::getStateInformation(juce::MemoryBlock& dest) {
 void BassDeamonProcessor::setStateInformation(const void* data, int bytes) {
     cancelAutoMix();
     if (auto xml = getXmlFromBinary(data, bytes)) {
-        if (xml->hasTagName(parameters.state.getType()) && xml->getIntAttribute("schemaVersion", 1) <= 13) {
+        if (xml->hasTagName(parameters.state.getType()) && xml->getIntAttribute("schemaVersion", 1) <= 14) {
             invalidatePhaseCheck();
             discardPhaseLearn();
             discardKickEqLearn();
@@ -743,17 +761,6 @@ void BassDeamonProcessor::setStateInformation(const void* data, int bytes) {
             const bool savedPeakMode=incoming.getChildWithProperty("id","duck.peak").isValid();
             if (!savedPeakMode)
                 parameters.getParameter("duck.peak")->setValueNotifyingHost(0);
-            // Preserve the response of older sessions that predate these parameters.
-            const std::array<std::pair<const char*,float>,5> oldPeakDefaults{{
-                {"duck.peakCeiling",-6.f}, {"duck.peakAttack",0.f},
-                {"duck.peakRelease",savedPeakMode?0.f:5.f}, {"duck.peakHold",0.f},
-                {"duck.peakMaxCut",float(bassdeamon::unlimitedPeakDuckCutDb)}
-            }};
-            for (const auto& [id, value] : oldPeakDefaults) {
-                if (incoming.getChildWithProperty("id",id).isValid()) continue;
-                auto* parameter=parameters.getParameter(id);
-                parameter->setValueNotifyingHost(parameter->convertTo0to1(value));
-            }
             for (int i = 0; i < incoming.getNumChildren(); ++i) {
                 const auto child = incoming.getChild(i);
                 if (auto* parameter = parameters.getParameter(child.getProperty("id").toString())) {
@@ -775,8 +782,18 @@ void BassDeamonProcessor::setStateInformation(const void* data, int bytes) {
                 auto* mode=parameters.getParameter("unmask.controlDb");mode->setValueNotifyingHost(0);
                 auto* amount=parameters.getParameter("unmask.attenuation");amount->setValueNotifyingHost(amount->convertTo0to1(6));
             }
+            // The Duck mode was restored above: resetting it here reopened
+            // Classic Duck sessions in Peak mode.
             if(xml->getIntAttribute("schemaVersion",1)<12)
-                for(size_t i=70;i<ids.size();++i){auto* p=parameters.getParameter(ids[i]);p->setValueNotifyingHost(p->getDefaultValue());}
+                for(size_t i=70;i<ids.size();++i){
+                    if(juce::String(ids[i])=="duck.peak")continue;
+                    auto* p=parameters.getParameter(ids[i]);p->setValueNotifyingHost(p->getDefaultValue());}
+            // Schema 14 redesigned Peak Duck (envelope detector, threshold,
+            // lookahead): earlier Peak timings and limits do not carry over.
+            if(xml->getIntAttribute("schemaVersion",1)<14)
+                for(const char* id:{"duck.peakCeiling","duck.peakAttack","duck.peakRelease","duck.peakHold",
+                                    "duck.peakMaxCut","duck.peakRange","duck.peakRms"}){
+                    auto* p=parameters.getParameter(id);p->setValueNotifyingHost(p->getDefaultValue());}
             if (xml->getIntAttribute("schemaVersion", 1) < 13) {
                 auto* bands = parameters.getParameter("unmask.bands");
                 bands->setValueNotifyingHost(bands->getDefaultValue());
