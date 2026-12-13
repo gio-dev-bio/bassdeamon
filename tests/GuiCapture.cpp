@@ -64,7 +64,7 @@ int captureGui(const juce::File& output){
     if(!save(output.getSiblingFile("GUI-Raw-Advanced.png")))return 1;
     setPhase("duck.timing",1);
     timedGui->refreshDisplayPage();
-    editor->setSize(840,609);
+    editor->setSize(960,696);
     if (!save(output.getSiblingFile("GUI-Raw-Sync-Min.png"))) return 1;
     editor->setSize(1200,870);
     setPhase("duck.timing",0);
@@ -88,7 +88,7 @@ int captureGui(const juce::File& output){
     setPhase("duck.peak",1);
     timedGui->refreshDisplayPage();
     if (!save(output.getSiblingFile("GUI-Raw-Peak-Duck.png"))) return 1;
-    editor->setSize(840,609);
+    editor->setSize(960,696);
     if (!save(output.getSiblingFile("GUI-Raw-Peak-Min.png"))) return 1;
     editor->setSize(1200,870);
     setPhase("duck.peak",0);

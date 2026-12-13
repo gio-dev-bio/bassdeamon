@@ -94,6 +94,7 @@ private:
     bool analysisWasBypassed=false, visualBypassed=false;
     double displaySampleRate=48000, workerAnalysisMilliseconds=0;
     juce::Image consoleBackground;
+    float backgroundScale=1;
     bassdeamon::SpectrumDisplay spectrumDisplay;
     juce::Slider analyzerRefresh;
     double syncedRefreshHz = 0;
@@ -104,6 +105,7 @@ private:
     double unmaskTotalPeak = 0, unmaskPathDepth = 0;
     bool unmaskPathDirty = true;
     bassdeamon::BeatScope visibleScope;
+    float scopeScale=0; int scopeScaleQuiet=0, scopeScaleView=-1; uint64_t scopeScaleCapture=0;
     juce::ComboBox scopeChannel;
     juce::TextButton phaseScopeButton{"PHASE A/B"};
     juce::TextButton phaseCheckButton{"PHASE CHECK"}, phaseZoomButton{"KICK ZOOM"};

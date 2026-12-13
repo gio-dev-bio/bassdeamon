@@ -1,3 +1,4 @@
+#include <vector>
 #include "Dsp.h"
 #include "Analyzer.h"
 #include <iostream>
@@ -23,6 +24,24 @@ int main(){try{
         for(int i=period+1;i<3*period;++i){AnalysisFrame f;f.beat=i*bpm/(60*sr);f.pre[0]=.3f;scope.tick(f,bpm,true);}
         check(scope.high==frozen,"scope HOLD moved");
         check(std::abs(scope.milliseconds-60000/bpm)<.001,"scope time scale wrong");
+    }
+    // The capture starts at the kick onset, not at the host grid: a kick off
+    // the grid and a host position that jumps still draw the same picture.
+    {
+        BeatScope scope;scope.prepare(48000);
+        const auto kickAt=[](long i){const long start=(i/24000)*24000+7000;if(i<start)return 0.f;
+            const double t=(i-start)/48000.;return float(.8*std::exp(-8*t)*std::sin(2*3.14159265358979*(45*t+75./30*(1-std::exp(-30*t)))));};
+        std::vector<std::array<float,BeatScope::size>> pictures;uint64_t seen=0;
+        for(long i=0;i<24000*6;++i){
+            AnalysisFrame f;f.kick={kickAt(i),kickAt(i)};f.post={.2f*float(std::sin(i*.0072)),0};
+            f.beat=(i%5000==0)?double(i%977):i/24000.;
+            scope.tick(f,120,false);
+            if(scope.completed!=seen){seen=scope.completed;if(scope.triggered)pictures.push_back(scope.high[BeatScope::kickMono]);}
+        }
+        check(pictures.size()>=4,"kick trigger did not capture every beat");
+        check(pictures.size()>=4&&pictures[2]==pictures[3],"same kick drew a different picture");
+        size_t onset=0;while(onset<BeatScope::size&&std::abs(pictures.back()[onset])<.01f)++onset;
+        check(onset<=3,"kick onset is not at the left edge after the 2 ms pre-trigger");
     }
     // The two channels must be folded sample by sample before the scope bins.
     BeatScope stereo;

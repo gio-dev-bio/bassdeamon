@@ -5,11 +5,16 @@ namespace console {
 inline const juce::Colour cream{0xffe6d5b5}, amber{0xffffb54f}, copper{0xff9d7350};
 inline const juce::Colour ink{0xff141412}, muted{0xff9a9c8c}, orange{0xffe76931};
 inline juce::Font font(float size, bool bold = false) {
-    return juce::Font(juce::FontOptions("Helvetica Neue", size, bold ? juce::Font::bold : juce::Font::plain));
+    // Small captions are drawn one point larger: below 13 px they become
+    // unreadable once the editor is scaled down.
+    const float readable = size < 13.f ? size + 1.f : size;
+    return juce::Font(juce::FontOptions("Helvetica Neue", readable, bold ? juce::Font::bold : juce::Font::plain));
 }
 inline void text(juce::Graphics& g, const juce::String& s, juce::Rectangle<float> r,
                  float size = 15, juce::Colour colour = cream, juce::Justification align = juce::Justification::centredLeft) {
-    g.setColour(colour); g.setFont(font(size)); g.drawText(s, r, align, false);
+    g.setColour(colour); g.setFont(font(size));
+    // Squeeze a long caption slightly rather than cutting it with an ellipsis.
+    g.drawFittedText(s, r.getSmallestIntegerContainer(), align, 1, .8f);
 }
 inline void screw(juce::Graphics& g, float x, float y) {
     g.setColour(juce::Colours::black.withAlpha(0.7f)); g.fillEllipse(x-6,y-5,14,14);
@@ -330,7 +335,7 @@ private:
             const auto drawLabel=[&](const char* label,juce::Rectangle<float> bounds,bool selected) {
                 g.setColour(selected?cream:muted);
                 g.setFont(font(11,!raw));
-                g.drawFittedText(label,bounds.toNearestInt(),juce::Justification::centred,1);
+                g.drawFittedText(label,bounds.toNearestInt(),juce::Justification::centred,1,.6f);
             };
             drawLabel(band?"FULL-BAND":"MAIN",r.withWidth(labelWidth),!on);
             drawLabel(band?"LOW-BAND":"ADV",r.withX(cx+radius+5).withWidth(labelWidth),on);
@@ -340,7 +345,7 @@ private:
             g.setFont(font(r.getHeight()<25?11.0f:12.5f,!raw));
             const auto label=b.getButtonText()=="ON" || b.getButtonText()=="OFF"
                 ? juce::String(on?"ON":"OFF") : b.getButtonText();
-            g.drawFittedText(label,labelArea.toNearestInt(),juce::Justification::centred,1);
+            g.drawFittedText(label,labelArea.toNearestInt(),juce::Justification::centred,1,.6f);
         }
         if (hover && b.isEnabled()) {
             g.setColour(cream.withAlpha(.15f));

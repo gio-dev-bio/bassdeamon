@@ -87,57 +87,61 @@ public:
     }
     void setSubFrequency(double hz) noexcept { for (auto& filter : subFilters) filter.setCutoff(hz,rate); }
     uint64_t completed=0;double milliseconds=500;
+    // True when the published capture starts at a kick onset, false when it
+    // free-ran because no kick arrived.
+    bool triggered=false;
     void prepare(double sr) noexcept {
         rate=sr;
+        preTrigger=std::clamp(int(std::round(sr*.002)),1,int(maxPreTrigger));
+        peakDecay=float(std::exp(-1/(2*sr)));fastDecay=float(std::exp(-1/(.02*sr)));
         subFilters={};setSubFrequency(120);
         phaseHz=0;setPhaseFrequency(60);
         resetTimeline(false);
     }
     void resetTimeline(bool hold) noexcept {
-        fallback=0;lastBeat=-1;cycle=-1;valid=false;
+        capturing=false;captureTriggered=false;written=0;historyCount=0;historyHead=0;
+        kickPeak=kickFast=0;armed=true;
         for (auto& filter : subFilters) filter.clear();
         for (auto& filter : phaseFilters) filter.z1=filter.z2=0;
         checkAnalyzer.reset();
         preCheckAnalyzer.reset();
         reset();
         if (!hold) {
-            low={};high={};completed=0;milliseconds=500;
+            low={};high={};completed=0;milliseconds=500;triggered=false;
             monoCheck={};subMonoCheck={};phaseCheck={};phaseCheckPre={};phaseMeasured=false;phaseDelta=measuredPhaseHz=0;
         }
     }
+    // A capture lasts one quarter note at the current tempo. It starts at a
+    // kick onset in the sidechain (with a 2 ms pre-trigger), like the edge
+    // trigger of a hardware oscilloscope, so the same kick is always drawn at
+    // the same place whatever the host reports as position. Without a kick
+    // the scope free-runs. Samples are never averaged: each bin keeps the
+    // exact minimum and maximum of the real kick + bass sum.
     void tick(const AnalysisFrame& f,double bpm,bool hold) noexcept {
         const double tempo=std::isfinite(bpm)&&bpm>=20&&bpm<=400?bpm:120;
-        const double step=tempo/(60*rate);
-        const double beat=f.beat>=0&&std::isfinite(f.beat)?f.beat:fallback;
-        fallback=beat+step;
-        const auto nextCycle=int64_t(std::floor(beat));const double phase=beat-std::floor(beat);
-        const size_t bin=std::min(size-1,size_t(phase*size));
-        // A host can repeat a single quarter note without changing its
-        // integer PPQ position. The wrap still finishes the previous capture.
-        const bool wrapped=nextCycle==cycle && lastBeat-beat>step*2;
-        if(nextCycle!=cycle || wrapped){
-            const bool complete=valid&&lastBin>=size-2&&!hold;
-            if(complete){
-                low=buildingLow;high=buildingHigh;++completed;milliseconds=60000/tempo;
-                monoCheck=stereoPower.measure();
-                subMonoCheck=subPower.measure();
-                phaseMeasured=phaseSamples>rate*60/tempo*.95 && phaseEnergy[0]>1e-5 &&
-                    phaseEnergy[1]>1e-5 && phaseEnergy[2]>1e-5;
-                if (phaseMeasured) {
-                    measuredPhaseHz=phaseHz;
-                    const double match=std::sqrt(phaseEnergy[0]/phaseEnergy[1]);
-                    const double common=phaseEnergy[0]+phaseEnergy[2];
-                    const double off=common+2*phaseEnergy[3], on=common+2*phaseEnergy[4]*match;
-                    phaseDelta=10*std::log10(std::max(on,common*1e-6)/std::max(off,common*1e-6));
-                }
-            }
-            reset();cycle=nextCycle;valid=bin==0;
-        } else if(lastBeat>=0&&std::abs(beat-lastBeat-step)>step*2)valid=false;
-        const float preL=f.pre[0]+f.kick[0], postL=f.post[0]+f.kick[0];
-        const float preR=f.pre[1]+f.kick[1], postR=f.post[1]+f.kick[1];
-        const float phaseKick=(f.kick[0]+f.kick[1])*.5f;
+        const float kickL=f.kick[0], kickR=f.kick[1];
+        const float preL=f.pre[0]+kickL, postL=f.post[0]+kickL;
+        const float preR=f.pre[1]+kickR, postR=f.post[1]+kickR;
+        const float phaseKick=(kickL+kickR)*.5f;
         const float phaseBass=(f.post[0]+f.post[1])*.5f;
         const float phaseBassPre=(f.pre[0]+f.pre[1])*.5f;
+        const std::array<float,streamCount> values{f.pre[0],f.post[0],kickL,
+            preL,postL,preR,postR,(preL+preR)*.5f,(postL+postR)*.5f, f.phase[0]+phaseKick, f.phase[1]+phaseKick,
+            phaseKick,phaseBass,phaseBassPre};
+
+        // Trigger on the sidechain kick.
+        const float level=std::max(std::abs(f.kick[0]),std::abs(f.kick[1]));
+        kickPeak=std::max(level,kickPeak*peakDecay);
+        kickFast=std::max(level,kickFast*fastDecay);
+        const float threshold=std::max(kickPeak*.3f,1e-3f);
+        if (kickFast<threshold*.5f) armed=true;
+        const bool onset=armed && kickFast>=threshold;
+        if (onset) armed=false;
+
+        if (capturing && written>=windowSamples) finish(hold);
+        if (onset && (!capturing || !captureTriggered)) begin(tempo,true);
+        else if (!capturing) begin(tempo,false);
+
         if (checkEnabled) {
             checkAnalyzer.add(phaseBass,phaseKick,f.phaseRevision,f.wetOutput);
             preCheckAnalyzer.add(phaseBassPre,phaseKick,f.phaseRevision,f.wetOutput);
@@ -153,11 +157,53 @@ public:
             phaseEnergy[3]+=off*k; phaseEnergy[4]+=on*k;
             ++phaseSamples;
         }
-        const std::array<float,streamCount> values{f.pre[0],f.post[0],f.kick[0],
-            preL,postL,preR,postR,(preL+preR)*.5f,(postL+postR)*.5f, f.phase[0]+phaseKick, f.phase[1]+phaseKick,
-            phaseKick,phaseBass,phaseBassPre};
         stereoPower.add(f.post[0],f.post[1]);
         subPower.add(subFilters[0].lowSide(f.post[0]),subFilters[1].lowSide(f.post[1]));
+        write(values);
+        history[size_t(historyHead)]=values;
+        historyHead=(historyHead+1)%int(maxPreTrigger);
+        historyCount=std::min(historyCount+1,int(maxPreTrigger));
+    }
+private:
+    using Values=std::array<float,streamCount>;
+    static constexpr size_t maxPreTrigger=512;
+    void reset() noexcept {
+        buildingLow={};buildingHigh={};sampled.fill(false);
+        stereoPower={}; subPower={}; phaseEnergy={}; phaseSamples=0;
+    }
+    void begin(double tempo,bool trigger) noexcept {
+        reset();
+        capturing=true;captureTriggered=trigger;written=0;
+        captureTempo=tempo;
+        windowSamples=std::max<int64_t>(int64_t(size),int64_t(std::ceil(rate*60/tempo-1e-9)));
+        // The pre-trigger samples already passed: replay them in order.
+        if (trigger) {
+            const int count=std::min(preTrigger,historyCount);
+            for (int i=count;i>0;--i)
+                write(history[size_t((historyHead-i+int(maxPreTrigger))%int(maxPreTrigger))]);
+        }
+    }
+    void finish(bool hold) noexcept {
+        capturing=false;
+        if (hold) return;
+        for (size_t bin=0;bin<size;++bin) if (!sampled[bin]) return;
+        low=buildingLow;high=buildingHigh;++completed;milliseconds=60000/captureTempo;
+        triggered=captureTriggered;
+        monoCheck=stereoPower.measure();
+        subMonoCheck=subPower.measure();
+        phaseMeasured=phaseSamples>rate*60/captureTempo*.95 && phaseEnergy[0]>1e-5 &&
+            phaseEnergy[1]>1e-5 && phaseEnergy[2]>1e-5;
+        if (phaseMeasured) {
+            measuredPhaseHz=phaseHz;
+            const double match=std::sqrt(phaseEnergy[0]/phaseEnergy[1]);
+            const double common=phaseEnergy[0]+phaseEnergy[2];
+            const double off=common+2*phaseEnergy[3], on=common+2*phaseEnergy[4]*match;
+            phaseDelta=10*std::log10(std::max(on,common*1e-6)/std::max(off,common*1e-6));
+        }
+    }
+    void write(const Values& values) noexcept {
+        if (!capturing || written>=windowSamples) return;
+        const size_t bin=size_t(std::min<int64_t>(int64_t(size)-1,written*int64_t(size)/windowSamples));
         for (size_t t=0;t<values.size();++t) {
             if (sampled[bin]) {
                 buildingLow[t][bin]=std::min(buildingLow[t][bin],values[t]);
@@ -165,12 +211,7 @@ public:
             } else buildingLow[t][bin]=buildingHigh[t][bin]=values[t];
         }
         sampled[bin]=true;
-        lastBeat=beat;lastBin=bin;
-    }
-private:
-    void reset() noexcept {
-        buildingLow={};buildingHigh={};sampled.fill(false);lastBin=0;
-        stereoPower={}; subPower={}; phaseEnergy={}; phaseSamples=0;
+        ++written;
     }
     std::array<Wave,streamCount> buildingLow{},buildingHigh{};
     std::array<bool,size> sampled{};
@@ -194,7 +235,14 @@ private:
     bool checkEnabled=false;
     StereoPower stereoPower, subPower;
     std::array<SubMono,2> subFilters;
-    double rate=48000,fallback=0,lastBeat=-1;int64_t cycle=-1;size_t lastBin=0;bool valid=false;
+    std::array<Values,maxPreTrigger> history{};
+    int historyHead=0,historyCount=0,preTrigger=96;
+    double rate=48000,captureTempo=120;
+    int64_t written=0,windowSamples=24000;
+    bool capturing=false,captureTriggered=false,armed=true;
+    float kickPeak=0,kickFast=0;
+    // Peak memory ~2 s, onset envelope ~20 ms.
+    float peakDecay=.99999f,fastDecay=.999f;
 };
 
 // Message-thread analysis only. Stereo powers are averaged, not mono-summed:

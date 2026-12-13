@@ -43,8 +43,12 @@ juce::AudioProcessorValueTreeState::ParameterLayout BassDeamonProcessor::layout(
         p.add(std::make_unique<juce::AudioParameterBool>(juce::ParameterID{id, 1}, name, initial));
     };
     const auto continuous = [&](const char* id, const char* name, float lo, float hi, float initial, float step=.001f) {
+        auto attributes=juce::AudioParameterFloatAttributes();
+        // Frequencies read with one decimal in the editor fields and the host.
+        if (juce::String(name).endsWith("(Hz)"))
+            attributes=attributes.withStringFromValueFunction([](float value,int){return juce::String(value,1);});
         p.add(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{id, 1}, name,
-              juce::NormalisableRange<float>(lo, hi, step), initial));
+              juce::NormalisableRange<float>(lo, hi, step), initial, attributes));
     };
     boolean("glue.on", "GLUE active", true);
     continuous("glue.amount", "GLUE amount", 0, 1, 0.35f);

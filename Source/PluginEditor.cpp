@@ -79,7 +79,7 @@ void paintReductionMeter(juce::Graphics& g,float x,float y,float reduction,int f
         console::text(g,juce::String(-tickDb),{tick.x-12,tick.y-11,24,10},9,console::ink,
                       juce::Justification::centred);
     }
-    if (raw) console::text(g,"GAIN REDUCTION",{meter.getX(),y+4,width,14},12,console::ink,juce::Justification::centred);
+    console::text(g,"GAIN REDUCTION",{meter.getX(),y+4,width,14},12,console::ink,juce::Justification::centred);
     const juce::Point<float> pivot(meter.getCentreX(),dial.getBottom()-8.f);
     const auto tip=mark(reduction);
     const auto direction=(tip-pivot)/tip.getDistanceFrom(pivot);
@@ -94,10 +94,9 @@ void paintReductionMeter(juce::Graphics& g,float x,float y,float reduction,int f
     g.fillPath(needle);
     g.setColour(console::ink.withAlpha(.9f));
     g.fillEllipse(pivot.x-2.5f,pivot.y-2.5f,5.f,5.f);
-    if (!raw) console::text(g,"GAIN REDUCTION",{meter.getX()+8,y+55,104,18},12,console::ink);
-    const float readoutY=y+(raw?46.f:55.f);
+    const float readoutY=y+46.f;
     const float displayedDb=reduction>=.05f?-reduction:0.f;
-    const auto readout=reduction>=239.95f?juce::String("MUTE"):juce::String(displayedDb,1)+" dB";
+    const auto readout=reduction>=60.f?juce::String("MUTE"):juce::String(displayedDb,1)+" dB";
     console::text(g,readout,{meter.getRight()-70,readoutY,61,18},12,console::ink,
                   juce::Justification::centredRight);
     }
@@ -576,7 +575,7 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     layoutUnmask();
     refreshDisplayPage();
     setResizable(true,true);
-    setResizeLimits(840,609,1560,1131);
+    setResizeLimits(960,696,1560,1131);
     if(auto* c=getConstrainer()) c->setFixedAspectRatio(1200.0/870.0);
     setSize(1080,783);
     refreshVisuals(juce::Time::getMillisecondCounterHiRes());
@@ -939,8 +938,12 @@ void BassDeamonEditor::createTexture(){
 
 }
 void BassDeamonEditor::rebuildConsoleBackground() {
-    consoleBackground=juce::Image(juce::Image::RGB,1200,870,true);
+    // Rendered at the screen's physical resolution (Retina, editor size), so
+    // the frame and logo stay as sharp as the live text and knobs.
+    const float scale=std::clamp(backgroundScale,.5f,4.f);
+    consoleBackground=juce::Image(juce::Image::RGB,juce::roundToInt(1200*scale),juce::roundToInt(870*scale),true);
     juce::Graphics g(consoleBackground);
+    g.addTransform(juce::AffineTransform::scale(scale));
     g.fillAll(console::ink);
     skin.paintPanel(g,{5,5,1190,860});
     g.drawImageAt(grain,0,0);
@@ -958,8 +961,12 @@ void BassDeamonEditor::rebuildConsoleBackground() {
 }
 
 void BassDeamonEditor::paintConsole(juce::Graphics& g) {
-    if (!consoleBackground.isValid()) rebuildConsoleBackground();
-    g.drawImageAt(consoleBackground,0,0);
+    const float physical=g.getInternalContext().getPhysicalPixelScaleFactor();
+    if (!consoleBackground.isValid() || std::abs(physical-backgroundScale)>.01f) {
+        backgroundScale=physical;
+        rebuildConsoleBackground();
+    }
+    g.drawImageTransformed(consoleBackground,juce::AffineTransform::scale(1.f/std::clamp(backgroundScale,.5f,4.f)));
     const auto meter=[&](const char* label,float db,float x) {
         console::text(g,label,{x,69,68,24},12,console::cream);
         const float level=std::clamp((db+60.f)/60.f,0.f,1.f);
@@ -1439,6 +1446,25 @@ void BassDeamonEditor::paintWave(juce::Graphics& g){
             if (!mono) measure(Scope::preRight);
         }
     }
+    // A stable vertical scale: a quieter beat (phase cancellation) must look
+    // quieter, not be zoomed back up. The scale rises at once, in 3 dB steps,
+    // and only falls after eight captures more than 6 dB below it.
+    {
+        const int view=phaseCheckView?(comparePhasePre?3:2):phaseMeasured?1:mono?4:0;
+        if (view!=scopeScaleView || visibleScope.completed==0) {
+            scopeScaleView=view; scopeScale=0; scopeScaleQuiet=0; scopeScaleCapture=0;
+        }
+        if (visibleScope.completed!=scopeScaleCapture) {
+            scopeScaleCapture=visibleScope.completed;
+            const float steps=std::ceil(20.f*std::log10(maximum)/3.f-1e-4f);
+            const float quantized=std::pow(10.f,steps*3.f/20.f);
+            if (quantized>scopeScale) { scopeScale=quantized; scopeScaleQuiet=0; }
+            else if (quantized<scopeScale*.5f) {
+                if (++scopeScaleQuiet>=8) { scopeScale=quantized; scopeScaleQuiet=0; }
+            } else scopeScaleQuiet=0;
+        }
+        if (scopeScale>0) maximum=scopeScale;
+    }
     const auto lane=[&](juce::Rectangle<float> area,const char* label,Scope::Stream pre,Scope::Stream post) {
         const float centre=area.getCentreY();
         console::text(g,label,{55,centre-8,19,16},11,postColour.withAlpha(.8f));
@@ -1468,8 +1494,9 @@ void BassDeamonEditor::paintWave(juce::Graphics& g){
                 g.setColour(colour.withMultipliedAlpha(.18f));
                 g.strokePath(line,juce::PathStrokeType(4.f));
             }
-            g.setColour(colour.withMultipliedAlpha(dashed?.32f:.7f));
-            g.strokePath(peaks,juce::PathStrokeType(1.f));
+            // The exact minimum and maximum of each bin, at full strength.
+            g.setColour(colour.withMultipliedAlpha(dashed?.32f:1.f));
+            g.strokePath(peaks,juce::PathStrokeType(1.2f));
             g.setColour(colour);
             if (dashed) {
                 constexpr float lengths[]{5,4};
@@ -1508,10 +1535,12 @@ void BassDeamonEditor::paintWave(juce::Graphics& g){
         console::text(g,"MATCHED SUM  "+juce::String(delta>=0?"+":"")+juce::String(delta,1)+" dB @ "+
             juce::String(processor.phaseReferenceHz.load(),1)+" Hz",{285,581,222,14},11,postColour);
     }
-    const bool host=processor.tempoFromHost.load();
     const double timeShown=visibleScope.milliseconds*double(binCount)/Scope::size;
-    console::text(g,juce::String(binCount==Scope::size?"1/4 NOTE / ":"ZOOM / ")+juce::String(timeShown,1)+" ms / "+(host?"PROJECT ":"FALLBACK ")+
-        juce::String(processor.tempo.load(),1)+" BPM",{48,581,230,14},11,console::cream);
+    console::text(g,juce::String(binCount==Scope::size?"1/4 NOTE / ":"ZOOM / ")+juce::String(timeShown,1)+" ms / "+
+        (visibleScope.triggered?"KICK TRIGGER":"FREE RUN"),{48,581,230,14},11,console::cream);
+    if (visibleScope.completed>0)
+        console::text(g,"FULL SCALE "+juce::String(20*std::log10(maximum),0)+" dBFS",plot.withHeight(16).reduced(6,0),
+                      11,postColour.withAlpha(.7f),juce::Justification::centredRight);
     const auto& sub=visibleScope.subMonoCheck;
     if (phaseCheckView) {
         const auto& post=visibleScope.phaseCheck;
