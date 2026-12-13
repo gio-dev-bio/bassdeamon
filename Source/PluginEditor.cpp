@@ -446,7 +446,7 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     duckPeak.setTooltip("Select Peak Duck");
     duckModeAttachment=std::make_unique<juce::ParameterAttachment>(
         *processor.parameters.getParameter("duck.peak"),
-        [this](float) { refreshDisplayPage(); face.repaint(); }, &processor.undoManager);
+        [this](float value) { refreshDuckControls(value > .5f); face.repaint(); }, &processor.undoManager);
     duckClassic.onClick=[this] { duckModeAttachment->setValueAsCompleteGesture(0.f); };
     duckPeak.onClick=[this] { duckModeAttachment->setValueAsCompleteGesture(1.f); };
     addKnob("duck.peakCeiling","CEILING"," dBFS",false,{},
@@ -822,8 +822,11 @@ void BassDeamonEditor::refreshDisplayPage() {
     phaseAutoReference.setBounds(checkPage?juce::Rectangle<int>{587,136,144,26}:juce::Rectangle<int>{1000,219,144,26});
     phaseReference.setVisible(showPhaseAdvanced || checkPage);
     phaseAutoReference.setVisible(showPhaseAdvanced || checkPage);
+    refreshDuckControls(processor.parameters.getRawParameterValue("duck.peak")->load()>.5f);
+}
+
+void BassDeamonEditor::refreshDuckControls(bool peakDuck) {
     duckAdvanced.setToggleState(showDuckAdvanced,juce::dontSendNotification);
-    const bool peakDuck=processor.parameters.getRawParameterValue("duck.peak")->load()>.5f;
     duckClassic.setToggleState(!peakDuck,juce::dontSendNotification);
     duckPeak.setToggleState(peakDuck,juce::dontSendNotification);
     duckAdvanced.setVisible(!peakDuck);

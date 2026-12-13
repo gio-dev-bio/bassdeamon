@@ -50,6 +50,7 @@ private:
     void layoutMain();
     void layoutUnmask();
     void refreshDisplayPage();
+    void refreshDuckControls(bool peakDuck);
     bool phaseCheckIsCurrent(const bassdeamon::PhaseCheckResult&) const noexcept;
     juce::Component* control(const char* id);
     juce::TextButton analyzerTab{"ANALYZER"}, scopeTab{"SCOPE"};

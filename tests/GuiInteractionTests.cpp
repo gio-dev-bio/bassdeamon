@@ -139,8 +139,13 @@ int interactionTests(){
         gui->duckPeak.onClick();
         ensure(!gui->duckClassic.getToggleState() && gui->duckPeak.getToggleState(),
                "Peak button did not select Peak Duck");
+        gui->duckClassic.onClick();
+        ensure(state.getRawParameterValue("duck.peak")->load()==0 &&
+               gui->duckClassic.getToggleState() && !gui->duckPeak.getToggleState() &&
+               gui->control("duck.amount")->isVisible(),
+               "Classic button did not select Classic Duck");
+        gui->duckPeak.onClick();
         set("duck.peakCeiling",-12);
-        gui->refreshDisplayPage();
         auto* peakAttack=static_cast<BassDeamonEditor::Knob*>(gui->control("duck.peakAttack"));
         auto* peakRelease=static_cast<BassDeamonEditor::Knob*>(gui->control("duck.peakRelease"));
         ensure(processor->parameters.getRawParameterValue("duck.peak")->load()==1 &&
