@@ -446,10 +446,14 @@ private:
             float score=0;
             size_t measuredChannel=0;
             for (size_t channel=0;channel<2;++channel) {
-                const auto& levels=channelLevels[1][channel];
                 const auto& kickLevels=channelLevels[2][channel];
-                const float prominence=std::max(levels[b]-loudest[1][channel],kickLevels[b]-loudest[2][channel]);
-                const float weight=std::clamp((prominence+36.f)/16.f,0.f,1.f);
+                // The kick must be prominent here: its skirt 20 dB under its
+                // own peak is not a collision, however loud the bass is at
+                // that frequency. A weak bass partial can still mask a
+                // strong kick partial, so the bass is not gated the same way.
+                const float prominence=kickLevels[b]-loudest[2][channel];
+                const float ramp=std::clamp((prominence+18.f)/12.f,0.f,1.f);
+                const float weight=ramp*ramp*(3.f-2.f*ramp);
                 const float fine=weight*std::sqrt(fineSupport[1][channel][b]*fineSupport[2][channel][b]);
                 const auto& recent=recentCollision[channel];
                 const float event=recent[lo]+fraction*(recent[hi]-recent[lo]);
