@@ -21,9 +21,9 @@ constexpr int advancedButtonWidth=112, advancedButtonHeight=27;
 constexpr int panelLeft=24, panelStride=389, panelWidth=374;
 constexpr int moduleFooterY=733;
 constexpr int timingAttackY=635, timingReleaseY=683, timingFieldHeight=26;
-constexpr int duckAttackX=640, duckReleaseX=704, duckTimingWidth=62;
-constexpr int duckKnobY=616, duckKnobHeight=78;
-constexpr int duckPeakFieldY=709;
+constexpr int duckFieldX=704, duckFieldWidth=72;
+constexpr int duckKnobY=631, duckKnobHeight=97;
+constexpr int classicReleaseX=678, classicTimingWidth=88;
 constexpr std::array stageNames{"KICK EQ","GLUE","PHASE","SATURATION","DUCK","UNMASK"};
 
 void stageTitle(juce::Graphics& g, Stage stage, juce::Rectangle<float> area, float fontSize, bool enabled=true) {
@@ -737,8 +737,8 @@ void BassDeamonEditor::layoutMain() {
     place("duck.on",{702,511,58,25});duckAdvanced.setBounds(652,moduleFooterY,advancedButtonWidth,advancedButtonHeight);
     duckAdvanced.setComponentID("view-mode");
     duckAdvanced.onClick=[this]{showDuckAdvanced=!showDuckAdvanced;refreshDisplayPage();face.repaint();};
-    place("duck.amount",{482,620,144,112});
-    place("duck.peakCeiling",control("duck.amount")->getBounds());
+    place("duck.amount",{435,620,138,108});
+    place("duck.peakCeiling",{424,620,100,108});
     place("duck.peak",{586,511,106,25});
     place("duck.multiband",{419,733,192,27});
     const auto duckField=[&](const char* id,juce::Rectangle<int> bounds) {
@@ -748,20 +748,20 @@ void BassDeamonEditor::layoutMain() {
         knob->slider.setTextBoxStyle(juce::Slider::TextBoxLeft,false,bounds.getWidth(),24);
         knob->resized();
     };
-    const auto duckMiniKnob=[&](const char* id,int x) {
-        auto* knob=static_cast<Knob*>(place(id,{x,duckKnobY,duckTimingWidth,duckKnobHeight}));
-        knob->label.setFont(console::font(12));
-        knob->slider.setTextBoxStyle(juce::Slider::TextBoxBelow,false,duckTimingWidth,18);
+    const auto duckMiniKnob=[&](const char* id,int x,int width) {
+        auto* knob=static_cast<Knob*>(place(id,{x,duckKnobY,width,duckKnobHeight}));
+        knob->label.setFont(console::font(13));
+        knob->slider.setTextBoxStyle(juce::Slider::TextBoxBelow,false,width,21);
     };
-    duckMiniKnob("duck.attack",duckAttackX);
-    duckMiniKnob("duck.release",duckReleaseX);
-    duckMiniKnob("duck.peakAttack",duckAttackX);
-    duckMiniKnob("duck.peakRelease",duckReleaseX);
-    duckField("duck.peakHold",{duckAttackX,duckPeakFieldY,duckTimingWidth,24});
-    duckField("duck.peakMaxCut",{duckReleaseX,duckPeakFieldY,duckTimingWidth,24});
-    place("duck.releaseNote",{duckReleaseX,duckKnobY+29,duckTimingWidth,24});
-    place("duck.timing",{490,timingReleaseY,128,25});
-    duckField("duck.lowHz",{490,timingAttackY,128,25});
+    duckMiniKnob("duck.attack",580,classicTimingWidth);
+    duckMiniKnob("duck.release",classicReleaseX,classicTimingWidth);
+    duckMiniKnob("duck.peakAttack",534,73);
+    duckMiniKnob("duck.peakRelease",617,73);
+    duckField("duck.peakHold",{duckFieldX,643,duckFieldWidth,24});
+    duckField("duck.peakMaxCut",{duckFieldX,696,duckFieldWidth,24});
+    place("duck.releaseNote",{classicReleaseX,679,classicTimingWidth,24});
+    place("duck.timing",{431,timingReleaseY,138,25});
+    duckField("duck.lowHz",{431,timingAttackY,138,25});
 
     place("tube.on",{175,786,58,25});place("tube.audition",{241,786,65,25});
     const auto tubeField=[&](const char* id,int x,int width) {
@@ -994,7 +994,7 @@ void BassDeamonEditor::paintConsole(juce::Graphics& g) {
     const bool raw=skin.isRaw();
     if(raw) {
         g.setColour(juce::Colour(0xffa5a59c).withAlpha(.65f));
-        g.drawLine(244,626,244,721,.8f);g.drawLine(633,626,633,721,.8f);
+        g.drawLine(244,626,244,721,.8f);
     }
     paintReductionMeter(g,panelLeft+panelWidth*.5f,542,glueGr,20,raw);
     const bool peakDuck=processor.parameters.getRawParameterValue("duck.peak")->load()>.5f;
@@ -1021,19 +1021,21 @@ void BassDeamonEditor::paintConsole(juce::Graphics& g) {
     }
     if (peakDuck) {
         console::text(g,"RING MODULATION SIDECHAIN",{432,733,337,23},14,console::amber,juce::Justification::centred);
-        console::text(g,"HOLD",{duckAttackX,duckPeakFieldY-16,duckTimingWidth,16},12,console::muted,
+        g.setColour(console::muted.withAlpha(.55f));
+        g.drawLine(697,625,697,723,1.f);
+        console::text(g,"HOLD",{duckFieldX,622,duckFieldWidth,19},13,console::cream,
                       juce::Justification::centred);
-        console::text(g,"MAX CUT",{duckReleaseX,duckPeakFieldY-16,duckTimingWidth,16},12,console::muted,
+        console::text(g,"MAX CUT",{duckFieldX,675,duckFieldWidth,19},13,console::cream,
                       juce::Justification::centred);
-    } else if (control("duck.releaseNote")->isVisible()) {
-        console::text(g,"RELEASE",{duckReleaseX,duckKnobY+duckKnobHeight-24,duckTimingWidth,22},
-                      12,console::cream,juce::Justification::centred);
+    } else {
+        if (control("duck.releaseNote")->isVisible())
+            console::text(g,"RELEASE",{classicReleaseX,duckKnobY+duckKnobHeight-24,classicTimingWidth,22},
+                          13,console::cream,juce::Justification::centred);
+        if (showDuckAdvanced) {
+            console::text(g,"LOW-BAND FREQUENCY",{431,timingAttackY-19,138,19},12,console::muted);
+            console::text(g,"RELEASE MODE",{431,timingReleaseY-19,138,19},12,console::muted);
+        }
     }
-    if (!peakDuck && showDuckAdvanced) {
-        console::text(g,"LOW-BAND FREQUENCY",{490,timingAttackY-19,145,19},12,console::muted);
-        console::text(g,"RELEASE MODE",{490,timingReleaseY-19,128,19},12,console::muted);
-    }
-
 
     stageTitle(g,Stage::softTube,{39,782,137,31},17);
     for (const auto& caption : std::array<std::pair<const char*,float>,5>{{

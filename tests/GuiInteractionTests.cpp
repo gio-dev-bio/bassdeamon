@@ -150,9 +150,11 @@ int interactionTests(){
                peakRelease->slider.getSliderStyle()==juce::Slider::RotaryHorizontalVerticalDrag &&
                peakAttack->slider.getTextBoxPosition()==juce::Slider::TextBoxBelow &&
                peakRelease->slider.getTextBoxPosition()==juce::Slider::TextBoxBelow &&
-               peakAttack->getRight()<=peakRelease->getX() &&
-               peakAttack->getBottom()<=gui->control("duck.peakHold")->getY() &&
-               peakRelease->getBottom()<=gui->control("duck.peakMaxCut")->getY(),
+               gui->control("duck.peakCeiling")->getRight()+10<=peakAttack->getX() &&
+               peakAttack->getRight()+10<=peakRelease->getX() &&
+               peakRelease->getRight()+10<=gui->control("duck.peakHold")->getX() &&
+               peakRelease->getRight()+10<=gui->control("duck.peakMaxCut")->getX() &&
+               gui->control("duck.peakHold")->getBottom()+24<=gui->control("duck.peakMaxCut")->getY(),
                "Peak Duck timing knobs overlap other controls or lost their numeric readouts");
         set("duck.peakAttack",0);set("duck.peakRelease",5);
         set("duck.peakHold",0);set("duck.peakMaxCut",float(bassdeamon::unlimitedPeakDuckCutDb));
@@ -485,6 +487,8 @@ int interactionTests(){
     auto* duckReleaseNote=editor->control("duck.releaseNote");
     ensure(duckAttack->isVisible()&&duckRelease->isVisible()&&
            inColumn(*duckRelease,413)&&!duckReleaseNote->isVisible()&&
+           editor->control("duck.lowHz")->getRight()+10<=duckAttack->getX()&&
+           duckAttack->getRight()+10<=duckRelease->getX()&&
            duckAttack->slider.getSliderStyle()==juce::Slider::RotaryHorizontalVerticalDrag&&
            duckRelease->slider.getSliderStyle()==juce::Slider::RotaryHorizontalVerticalDrag,
            "Advanced Duck timing knobs are missing or outside the middle column");
