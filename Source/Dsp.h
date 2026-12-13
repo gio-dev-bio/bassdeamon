@@ -483,6 +483,8 @@ public:
         adaptiveUnmask = false;
         adaptiveBells = {};
         unmaskKickWeight = 0;
+        unmaskBassPeakE = 0;
+        unmaskKickPeak = 0;
         unmaskKeySpanDb = 30.;
         unmaskAgcSamples = 0;
         globalInitialised=globalPaused=false;globalRamp.reset(1);delayFade.reset(1);polarityRamp.reset(1);
@@ -510,6 +512,7 @@ public:
         parameterA = pole(500, sampleRate / 32); // ratio and automatic timing adapt over 500 ms
         cutAttackA = pole(8, sampleRate); cutReleaseA = pole(120, sampleRate);
         focusA = pole(200, sampleRate / 32); peakA = pole(kickPeakHoldMs, sampleRate);
+        unmaskKickPeakA = pole(1000, sampleRate);
         filterParameterA = pole(20, sampleRate / 32);
         attackA = pole(attackMs, sampleRate); releaseA = pole(releaseMs, sampleRate);
     }
@@ -558,6 +561,8 @@ public:
         adaptiveUnmask = false;
         adaptiveBells = {};
         unmaskKickWeight = 0;
+        unmaskBassPeakE = 0;
+        unmaskKickPeak = 0;
         unmaskKeySpanDb = 30.;
         unmaskAgcSamples = 0;
         focusCandidate=-1;focusCandidateSamples=0;
@@ -802,6 +807,9 @@ public:
             }
             const double kp = power(k, 2);
             kickHeld = std::max(std::max(std::abs(k[0]), std::abs(k[1])), kickHeld * peakA);
+            // Unmask times its cut against the last hit, not a fast-decaying
+            // peak that would follow a long kick tail down and keep it "loud".
+            unmaskKickPeak = std::max(std::max(std::abs(k[0]), std::abs(k[1])), unmaskKickPeak * unmaskKickPeakA);
             // Keep the reference through short gaps and reacquire it on the next phrase.
             if (inputPower > 1e-8) { // -80 dBFS
                 glueQuietSamples = 0;
@@ -1098,7 +1106,7 @@ public:
             if (adaptive) {
                 if (s.unmask) measureUnmaskBands(beforeUnmask, k, channels, selectedPower);
                 if (controlCounter == 0) {
-                    const double level = std::sqrt(kickFast) / std::max(kickHeld, 1e-12);
+                    const double level = std::sqrt(kickFast) / std::max(unmaskKickPeak, 1e-12);
                     const double body = std::clamp((level - .0631) / (.32 - .0631), 0., 1.);
                     const double weight = s.unmask && kick ? body * body * (3 - 2 * body) : 0.;
                     selectUnmaskBands(s.unmaskBandLimit, focusLow, focusHigh, directDepth, weight);
@@ -1145,7 +1153,7 @@ public:
                         focusBassE[band] = follow(focusBassE[band], selectedPower(filtered), bandA);
                     }
                 }
-                double maxCut = 0, directActivity = 0, legacyTarget = 0;
+                double maxCut = 0, directActivity = 0, legacyTarget = 0, bassPeakE = 0;
                 size_t directBand = 0;
                 auto legacy=x;
                 for (size_t b = 0; b < frequencies.size(); ++b) {
@@ -1168,8 +1176,14 @@ public:
                     legacyTarget = std::max(legacyTarget, -target);
                     cutDb[b] = follow(cutDb[b], target, target < cutDb[b] ? cutAttackA : cutReleaseA);
                     maxCut = std::max(maxCut, -cutDb[b]);
-                    const double directEvidence = keySpan < 30 && kickE[b] < bassE[b]
-                        ? unmaskOverlapActivity(bassE[b], kickE[b], keySpan) : activity;
+                    // The bass must be present in this band, not just the skirt
+                    // of a note elsewhere: 0 at 24 dB, full 12 dB below its peak band.
+                    const double bassProminence = std::clamp(
+                        (10 * std::log10(std::max(bassE[b], 1e-20) / std::max(unmaskBassPeakE, 1e-20)) + 24) / 12, 0., 1.);
+                    bassPeakE = std::max(bassPeakE, bassE[b]);
+                    const double directEvidence = (keySpan < 30 && kickE[b] < bassE[b]
+                        ? unmaskOverlapActivity(bassE[b], kickE[b], keySpan) : activity)
+                        * bassProminence * bassProminence * (3 - 2 * bassProminence);
                     const double weightedActivity = directEvidence * focusWeights[b];
                     if (weightedActivity > directActivity) {
                         directActivity = weightedActivity;
@@ -1177,16 +1191,22 @@ public:
                     }
                     for (int c = 0; c < channels; ++c) legacy[c] = filters[b][c].tick(legacy[c]);
                 }
+                unmaskBassPeakE = bassPeakE;
                 const bool nearRoot = learnedRoot > 0 && std::abs(focusHz - learnedRoot) <= learnedRoot * .10;
                 const bool upperFocus = s.unmaskTrack && !nearRoot && isUnmaskUpperBand(focusHz, learnedRoot);
-                if (controlCounter == 0 && s.unmaskTrack) {
+                if (controlCounter == 0) {
                     // As the kick fades, its weak tail must not drive a stronger
                     // cut just because the bass is now louder by comparison.
-                    const double level = std::sqrt(kickFast) / std::max(kickHeld, 1e-12);
+                    // Manual focus compares with the last hit (1 s hold) so a long
+                    // kick tail cannot keep it at full depth like a static notch.
+                    const double reference = s.unmaskTrack ? kickHeld : unmaskKickPeak;
+                    const double level = std::sqrt(kickFast) / std::max(reference, 1e-12);
                     const double body = std::clamp((level - .0631) / (.32 - .0631), 0., 1.);
                     unmaskKickWeight = body * body * (3 - 2 * body);
                 }
-                const double kickWeight = s.unmaskTrack ? unmaskKickWeight : 1;
+                // Manual focus also follows the kick body. Otherwise any
+                // audible kick tail holds the bell down as a static notch.
+                const double kickWeight = unmaskKickWeight;
                 double targetDepth = directDepth;
                 if (s.unmaskTrack && !nearRoot) {
                     if (controlCounter == 0 && upperFocus)
@@ -1380,22 +1400,32 @@ private:
     }
 
     void selectUnmaskBands(int limit, double low, double high, double depth, double weight) noexcept {
+        // Where to cut comes from the slow, narrow detectors and is kept
+        // between hits. When to cut follows the kick body (weight).
+        const int holdSamples = static_cast<int>(sampleRate); // potentials survive about 1 s between hits
         for (auto& bell : adaptiveBells) {
-            bell.target = 0;
             bell.replacing = false;
+            if (bell.potential > 0 && (bell.age += 32) > holdSamples) bell.potential = 0;
         }
-        if (depth <= 0 || weight <= 0) return;
+        const auto updateTargets = [&] {
+            for (auto& bell : adaptiveBells) bell.target = depth > 0 ? std::min(bell.potential, depth) * weight : 0.;
+        };
+        if (depth <= 0 || weight <= 0) { updateTargets(); return; }
         struct Candidate { double hz = 0, cut = 0, score = 0; };
         const auto nearby = [](double a, double b) { return std::abs(a - b) <= b * .08; };
         std::array<Candidate, 40> candidates{};
         const auto shared = [&](size_t i) {
             return std::min(upperDetectors[i].bassPower, upperDetectors[i].kickPower);
         };
+        double kickPeak = 0;
+        for (size_t i = 0; i < upperBandCount; ++i) kickPeak = std::max(kickPeak, upperDetectors[i].kickPower);
         for (size_t i = 2; i + 2 < upperBandCount; ++i) {
             const auto& band = upperDetectors[i];
             const double energy = shared(i), left = shared(i - 1), right = shared(i + 1);
-            if (energy <= 3.16227766e-7 || energy < std::max(left, right) || band.bassPower <= band.kickPower)
-                continue;
+            if (energy <= 3.16227766e-7 || energy < std::max(left, right)) continue;
+            // The kick must have real energy here relative to its own spectrum:
+            // its skirt 20 dB down is not a collision, however loud the bass.
+            if (band.kickPower < kickPeak * .01) continue;
             const auto hasPeak = [&](double UpperDetector::* power) {
                 const double local = std::max({upperDetectors[i-1].*power, band.*power, upperDetectors[i+1].*power});
                 return local > std::max(upperDetectors[i-2].*power, upperDetectors[i+2].*power);
@@ -1403,47 +1433,60 @@ private:
             if (!hasPeak(&UpperDetector::kickPower) || !hasPeak(&UpperDetector::bassPower)) continue;
             const double hz = band.frequency * std::exp(upperBandStep * unmaskPeakOffset(left, energy, right));
             if (hz < low || hz > high) continue;
-            const double cut = std::min(depth, 10. * std::log10(band.bassPower / band.kickPower)) * weight;
+            // Relative balance in the band: a bass 6 dB under the kick does
+            // not compete with it (e.g. after Duck); 6 dB over it gets the
+            // full cut. The potential is kept, so the next hit is cut on its
+            // attack even though the kick dominates at that instant.
+            const double balance = std::clamp((10 * std::log10(band.bassPower / band.kickPower) + 6) / 12, 0., 1.);
+            const double cut = depth * balance * balance * (3 - 2 * balance);
             if (cut < .05) continue;
             const bool alreadyActive = std::any_of(adaptiveBells.begin(), adaptiveBells.end(),
-                [&](const AdaptiveBell& bell) { return bell.cut >= .05 && nearby(bell.hz, hz); });
-            candidates[i] = {hz, cut, (band.bassPower - band.kickPower) * (alreadyActive ? 1.30 : 1.)};
+                [&](const AdaptiveBell& bell) { return bell.potential >= .05 && nearby(bell.hz, hz); });
+            candidates[i] = {hz, cut, energy * (alreadyActive ? 1.30 : 1.)};
         }
         std::array<Candidate, maxUnmaskBands> selected{};
         for (int i = 0; i < std::clamp(limit, 1, maxUnmaskBands); ++i) {
             const auto best = std::max_element(candidates.begin(), candidates.end(),
                 [](const Candidate& a, const Candidate& b) { return a.score < b.score; });
             if (best->score == 0) break;
-            selected[i] = *best;
+            selected[size_t(i)] = *best;
             for (auto& candidate : candidates)
-                if (nearby(candidate.hz, selected[i].hz)) candidate.score = 0;
+                if (nearby(candidate.hz, selected[size_t(i)].hz)) candidate.score = 0;
         }
         // Keep the filter state when the order of two peaks changes.
         for (auto& bell : adaptiveBells) {
+            bool matched = false;
             for (auto& candidate : selected) {
                 if (candidate.hz == 0 || !nearby(bell.hz, candidate.hz)) continue;
                 bell.hz = follow(bell.hz, candidate.hz, filterParameterA);
-                bell.target = candidate.cut;
+                bell.potential = candidate.cut;
+                bell.age = 0;
                 candidate = {};
+                matched = true;
                 break;
             }
+            // A note that left this band during a kick body fades out quickly.
+            if (!matched && weight > .5) bell.potential *= .99;
+            if (bell.potential < .05) bell.potential = 0;
         }
         for (const auto& candidate : selected) {
             if (candidate.hz == 0) continue;
             const auto free = std::find_if(adaptiveBells.begin(), adaptiveBells.end(),
-                [](const AdaptiveBell& bell) { return bell.cut == 0 && bell.target == 0 && bell.filters[0].b0 == 1.; });
+                [](const AdaptiveBell& bell) { return bell.cut == 0 && bell.potential == 0 && bell.filters[0].b0 == 1.; });
             // Let the old band release before replacing a filter slot.
             if (free == adaptiveBells.end() ||
                 std::count_if(adaptiveBells.begin(), adaptiveBells.end(), [](const AdaptiveBell& bell) {
-                    return bell.cut > 0 || bell.target > 0 || bell.filters[0].b0 != 1.;
+                    return bell.cut > 0 || bell.potential > 0 || bell.filters[0].b0 != 1.;
                 }) >= limit) {
                 for (auto& bell : adaptiveBells)
-                    if (bell.target == 0 && bell.cut > 0) bell.replacing = true;
+                    if (bell.potential == 0 && bell.cut > 0) bell.replacing = true;
                 break;
             }
             free->hz = candidate.hz;
-            free->target = candidate.cut;
+            free->potential = candidate.cut;
+            free->age = 0;
         }
+        updateTargets();
     }
 
     void setUnmaskBell(std::array<Biquad, 2>& pair, double frequency, double q, double cut) noexcept {
@@ -1626,6 +1669,10 @@ private:
     struct AdaptiveBell {
         std::array<Biquad, 2> filters{};
         double hz = 0, cut = 0, target = 0;
+        // Cut learned during kick bodies. The kick envelope times the cut,
+        // so later hits are cut on the attack, not after the slow detectors.
+        double potential = 0;
+        int age = 0;
         bool replacing = false;
     };
     std::array<AdaptiveBell, maxUnmaskBands> adaptiveBells{};
@@ -1636,7 +1683,7 @@ private:
     bool upperRetuning = false;
     double unmaskRootHz = 0, rootBassPower = 0, rootKickPower = 0, earlyRootKickPower = 0;
     double unmaskBassReference = 0, unmaskKickReference = 0, rootActivity = 0;
-    double unmaskKickWeight = 0;
+    double unmaskKickWeight = 0, unmaskBassPeakE = 0, unmaskKickPeak = 0, unmaskKickPeakA = 0;
     int unmaskAgcSamples = 0;
     std::array<double, bandCount> bassE{}, kickE{}, focusBassE{}, cutDb{}, focusWeights{};
     std::array<Delay, 2> delays;
