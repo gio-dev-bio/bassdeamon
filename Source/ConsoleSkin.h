@@ -249,7 +249,20 @@ public:
     void drawToggleButton(juce::Graphics& g,juce::ToggleButton& b,bool hover,bool down) override {metalToggle(g,b,hover,down,b.getComponentID()=="duck.multiband");}
     void drawButtonBackground(juce::Graphics& g,juce::Button& b,const juce::Colour&,bool hover,bool down) override {
         if (b.getComponentID()=="view-mode") metalToggle(g,b,hover,down,true);
-        else button(g,b,hover,down,b.getToggleState());
+        else if (b.getComponentID()=="duck-mode") {
+            const auto r=b.getLocalBounds().toFloat().reduced(1);
+            const bool selected=b.getToggleState();
+            const auto top=selected?amber:juce::Colour(0xff333638);
+            const auto bottom=selected?juce::Colour(0xffcb9751):juce::Colour(0xff202224);
+            g.setGradientFill(juce::ColourGradient(hover?top.brighter(.12f):top,0,r.getY(),
+                down?bottom.darker(.2f):bottom,0,r.getBottom(),false));
+            g.fillRoundedRectangle(r,3);
+            g.setColour(copper.withAlpha(.7f));
+            g.drawRoundedRectangle(r,3,.75f);
+            g.setColour(selected?ink:cream);
+            g.setFont(font(11,true));
+            g.drawFittedText(b.getButtonText(),r.reduced(3,0).toNearestInt(),juce::Justification::centred,1);
+        } else button(g,b,hover,down,b.getToggleState());
     }
     void drawButtonText(juce::Graphics&,juce::TextButton&,bool,bool) override {}
     void drawComboBox(juce::Graphics& g,int w,int h,bool,int,int,int,int,juce::ComboBox&) override {

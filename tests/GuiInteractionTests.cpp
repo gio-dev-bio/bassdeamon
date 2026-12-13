@@ -45,7 +45,7 @@ int interactionTests(){
                "A fresh instance must start with Peak Duck selected and Duck off");
         ensure(std::abs(state.getRawParameterValue("duck.peakAttack")->load()-3)<.0001f &&
                std::abs(state.getRawParameterValue("duck.peakRelease")->load()-25)<.0001f &&
-               std::abs(state.getRawParameterValue("duck.peakHold")->load()-12)<.0001f &&
+               std::abs(state.getRawParameterValue("duck.peakHold")->load()-25)<.0001f &&
                std::abs(state.getRawParameterValue("duck.peakMaxCut")->load()-4)<.0001f &&
                std::abs(state.getRawParameterValue("duck.peakCeiling")->load()+3)<.0001f,
                "A fresh instance has incorrect Peak Duck parameter defaults");
@@ -118,10 +118,11 @@ int interactionTests(){
         }
         std::cout<<"PASS real Duck needle follows short hits independently of analyzer capture and releases when idle\n";
 
-        auto* peakButton=static_cast<juce::Button*>(gui->control("duck.peak"));
-        ensure(peakButton->isVisible() &&
-               gui->face.getComponentAt(peakButton->getBounds().getCentre())==peakButton,
-               "Peak Duck button is unavailable or covered");
+        for (auto* mode : {&gui->duckClassic,&gui->duckPeak})
+            ensure(mode->isVisible() && gui->face.getComponentAt(mode->getBounds().getCentre())==mode,
+                   "Duck mode button is unavailable or covered");
+        ensure(gui->duckClassic.getToggleState() && !gui->duckPeak.getToggleState(),
+               "Duck mode selector did not reflect the Classic mode");
         juce::MemoryBlock originalState;
         processor->getStateInformation(originalState);
         auto legacy=BassDeamonProcessor::getXmlFromBinary(originalState.getData(),int(originalState.getSize()));
@@ -135,7 +136,9 @@ int interactionTests(){
         juce::MemoryBlock legacyState;
         BassDeamonProcessor::copyXmlToBinary(*legacy,legacyState);
 
-        peakButton->setToggleState(true,juce::sendNotificationSync);
+        gui->duckPeak.onClick();
+        ensure(!gui->duckClassic.getToggleState() && gui->duckPeak.getToggleState(),
+               "Peak button did not select Peak Duck");
         set("duck.peakCeiling",-12);
         gui->refreshDisplayPage();
         auto* peakAttack=static_cast<BassDeamonEditor::Knob*>(gui->control("duck.peakAttack"));

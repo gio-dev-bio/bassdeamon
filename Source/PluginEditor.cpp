@@ -438,7 +438,17 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     face.addAndMakeVisible(phaseScopeButton);
     addSwitch("duck.on","OFF",{160,1289,62,27},"Duck the full bass signal from the existing kick sidechain.");
     addKnob("duck.amount","AMOUNT"," dB",false,{},"Maximum Duck attenuation.");
-    addSwitch("duck.peak","PEAK DUCK",{},"Ring Modulation Sidechain. Reserve headroom for each kick sample with linked full-band bass gain.");
+    for (auto* mode : {&duckClassic, &duckPeak}) {
+        mode->setComponentID("duck-mode");
+        face.addAndMakeVisible(*mode);
+    }
+    duckClassic.setTooltip("Select Classic Duck");
+    duckPeak.setTooltip("Select Peak Duck");
+    duckModeAttachment=std::make_unique<juce::ParameterAttachment>(
+        *processor.parameters.getParameter("duck.peak"),
+        [this](float) { refreshDisplayPage(); face.repaint(); }, &processor.undoManager);
+    duckClassic.onClick=[this] { duckModeAttachment->setValueAsCompleteGesture(0.f); };
+    duckPeak.onClick=[this] { duckModeAttachment->setValueAsCompleteGesture(1.f); };
     addKnob("duck.peakCeiling","CEILING"," dBFS",false,{},
         "Combined peak target at the Duck stage. Attack and Max Cut can allow peaks above the target.");
     addKnob("duck.peakAttack","ATTACK"," ms",false,{},
@@ -739,7 +749,8 @@ void BassDeamonEditor::layoutMain() {
     duckAdvanced.onClick=[this]{showDuckAdvanced=!showDuckAdvanced;refreshDisplayPage();face.repaint();};
     place("duck.amount",{435,620,138,108});
     place("duck.peakCeiling",{424,620,100,108});
-    place("duck.peak",{586,511,106,25});
+    duckClassic.setBounds(570,511,59,25);
+    duckPeak.setBounds(629,511,59,25);
     place("duck.multiband",{419,733,192,27});
     const auto duckField=[&](const char* id,juce::Rectangle<int> bounds) {
         auto* knob=static_cast<Knob*>(place(id,bounds));
@@ -813,6 +824,8 @@ void BassDeamonEditor::refreshDisplayPage() {
     phaseAutoReference.setVisible(showPhaseAdvanced || checkPage);
     duckAdvanced.setToggleState(showDuckAdvanced,juce::dontSendNotification);
     const bool peakDuck=processor.parameters.getRawParameterValue("duck.peak")->load()>.5f;
+    duckClassic.setToggleState(!peakDuck,juce::dontSendNotification);
+    duckPeak.setToggleState(peakDuck,juce::dontSendNotification);
     duckAdvanced.setVisible(!peakDuck);
     control("duck.multiband")->setVisible(!peakDuck);
     control("duck.peakCeiling")->setVisible(peakDuck);

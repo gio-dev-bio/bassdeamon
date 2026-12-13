@@ -54,6 +54,8 @@ private:
     juce::Component* control(const char* id);
     juce::TextButton analyzerTab{"ANALYZER"}, scopeTab{"SCOPE"};
     juce::TextButton phaseAdvanced{"ADVANCED"}, duckAdvanced{"ADVANCED"};
+    juce::TextButton duckClassic{"CLASSIC"}, duckPeak{"PEAK"};
+    std::unique_ptr<juce::ParameterAttachment> duckModeAttachment;
     bool showScope=false, showPhaseAdvanced=false, showDuckAdvanced=false;
     std::array<juce::Component*,7> phaseControls{};
     void bindPhaseRotation(juce::Slider&);

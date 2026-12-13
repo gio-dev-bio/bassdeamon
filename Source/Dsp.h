@@ -32,7 +32,7 @@ inline constexpr double maxDuckDepthDb = 24.;
 inline constexpr double defaultPeakDuckCeilingDb = -3.;
 inline constexpr double defaultPeakDuckAttackMs = 3.;
 inline constexpr double defaultPeakDuckReleaseMs = 25.;
-inline constexpr double defaultPeakDuckHoldMs = 12.;
+inline constexpr double defaultPeakDuckHoldMs = 25.;
 inline constexpr double defaultPeakDuckMaxCutDb = 4.;
 inline constexpr double unlimitedPeakDuckCutDb = 60.;
 

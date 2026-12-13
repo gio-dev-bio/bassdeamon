@@ -31,7 +31,7 @@ void verifyPeakDuck() {
     settings.duck=settings.duckPeak=true;
     const auto newDefaults=settings;
     if (settings.duckPeakAttackMs!=3 || settings.duckPeakReleaseMs!=25 ||
-        settings.duckPeakHoldMs!=12 || settings.duckPeakMaxCutDb!=4 || settings.duckPeakCeilingDb!=-3)
+        settings.duckPeakHoldMs!=25 || settings.duckPeakMaxCutDb!=4 || settings.duckPeakCeilingDb!=-3)
         throw std::runtime_error("Incorrect default Peak Duck settings");
     settings.duckPeakCeilingDb=ceilingDb;
     settings.duckPeakAttackMs=settings.duckPeakReleaseMs=settings.duckPeakHoldMs=0;
