@@ -43,19 +43,20 @@ int interactionTests(){
         ensure(state.getRawParameterValue("duck.peak")->load()==1 &&
                state.getRawParameterValue("duck.on")->load()==0,
                "A fresh instance must start with Peak Duck selected and Duck off");
-        ensure(std::abs(state.getRawParameterValue("duck.peakAttack")->load()-3)<.0001f &&
-               std::abs(state.getRawParameterValue("duck.peakRelease")->load()-25)<.0001f &&
-               std::abs(state.getRawParameterValue("duck.peakHold")->load()-25)<.0001f &&
-               std::abs(state.getRawParameterValue("duck.peakMaxCut")->load()-4)<.0001f &&
-               std::abs(state.getRawParameterValue("duck.peakCeiling")->load()+3)<.0001f,
+        ensure(std::abs(state.getRawParameterValue("duck.peakAttack")->load()-2)<.0001f &&
+               std::abs(state.getRawParameterValue("duck.peakRelease")->load()-30)<.0001f &&
+               std::abs(state.getRawParameterValue("duck.peakHold")->load()-10)<.0001f &&
+               std::abs(state.getRawParameterValue("duck.peakCeiling")->load()+30)<.0001f,
                "A fresh instance has incorrect Peak Duck parameter defaults");
+        const int latency=int(std::round(bassdeamon::peakDuckLookaheadMs*.001*rate));
+        ensure(processor->getLatencySamples()==latency,"The Peak Duck lookahead latency is not reported to the host");
         ensure(gui->control("duck.peakCeiling")->isVisible() &&
-               gui->control("duck.peakHold")->isVisible() && gui->control("duck.peakMaxCut")->isVisible(),
-               "A fresh instance must show Ceiling, Hold and Max Cut");
+               gui->control("duck.peakHold")->isVisible(),
+               "A fresh instance must show Threshold and Hold");
         for (int n=0;n<block;++n) {buffer.setSample(0,n,.25f);buffer.setSample(1,n,.85f);}
         processor->processBlock(buffer,midi);
         for (int n=0;n<block;++n)
-            ensure(buffer.getSample(0,n)==.25f,"A fresh instance applied Peak Duck before activation");
+            ensure(buffer.getSample(0,n)==(n<latency?0.f:.25f),"A fresh instance applied Peak Duck before activation");
         std::cout<<"PASS new instance defaults to Peak Duck with Duck off and passes audio unchanged\n";
         set("duck.peak",0);set("duck.on",1);set("duck.attack",0);set("duck.release",20);
         processor->prepareToPlay(rate,block);
@@ -66,7 +67,7 @@ int interactionTests(){
             for (int n=0;n<block;++n) buffer.setSample(0,n,.25f);
             buffer.setSample(1,0,.02f);
             processor->processBlock(buffer,midi);
-            ensure(std::abs(buffer.getSample(0,0)-.25*bassdeamon::gain(-depth))<1e-7 &&
+            ensure(std::abs(buffer.getSample(0,latency)-.25*bassdeamon::gain(-depth))<1e-7 &&
                    processor->duckReduction.load()<4,"Fixture failed to peak and release within a single host block");
             gui->refreshVisuals(now);
             ensure(std::abs(gui->duckGr-depth)<.001f,"Needle missed the transient at the head of the host block");
@@ -150,86 +151,84 @@ int interactionTests(){
         auto* peakRelease=static_cast<BassDeamonEditor::Knob*>(gui->control("duck.peakRelease"));
         ensure(processor->parameters.getRawParameterValue("duck.peak")->load()==1 &&
                gui->control("duck.peakCeiling")->isVisible() && !gui->control("duck.amount")->isVisible() &&
-               peakAttack->isVisible() && peakRelease->isVisible() &&
-               std::abs(peakAttack->slider.getValue()-3)<.0001 && std::abs(peakRelease->slider.getValue()-25)<.0001 &&
+               peakAttack->isVisible() && peakRelease->isVisible() && gui->control("duck.peakHold")->isVisible() &&
+               std::abs(peakAttack->slider.getValue()-2)<.0001 && std::abs(peakRelease->slider.getValue()-30)<.0001 &&
                !gui->control("duck.attack")->isVisible() && !gui->control("duck.multiband")->isVisible(),
-               "Peak Duck did not expose its ceiling and new timings");
+               "Peak Duck did not expose Threshold, Attack, Hold and Release");
         ensure(peakAttack->slider.getSliderStyle()==juce::Slider::RotaryHorizontalVerticalDrag &&
                peakRelease->slider.getSliderStyle()==juce::Slider::RotaryHorizontalVerticalDrag &&
                peakAttack->slider.getTextBoxPosition()==juce::Slider::TextBoxBelow &&
                peakRelease->slider.getTextBoxPosition()==juce::Slider::TextBoxBelow &&
                gui->control("duck.peakCeiling")->getRight()+10<=peakAttack->getX() &&
                peakAttack->getRight()+10<=peakRelease->getX() &&
-               peakRelease->getRight()+10<=gui->control("duck.peakHold")->getX() &&
-               peakRelease->getRight()+10<=gui->control("duck.peakMaxCut")->getX() &&
-               gui->control("duck.peakHold")->getBottom()+24<=gui->control("duck.peakMaxCut")->getY(),
+               peakRelease->getRight()+10<=gui->control("duck.peakHold")->getX(),
                "Peak Duck timing knobs overlap other controls or lost their numeric readouts");
-        set("duck.peakAttack",0);set("duck.peakRelease",5);
-        set("duck.peakHold",0);set("duck.peakMaxCut",float(bassdeamon::unlimitedPeakDuckCutDb));
-        processor->prepareToPlay(rate,256);
-        buffer.clear();
-        for (int n=0;n<256;++n) buffer.setSample(0,n,-.2f);
-        buffer.setSample(1,0,.125f);
-        buffer.setSample(1,1,.5f);
-        processor->processBlock(buffer,midi);
-        const double room=bassdeamon::gain(-12)-.125;
 
-        const double firstReleaseSample=-.2*(1-std::exp(-1./(.005*rate)));
-        ensure(std::abs(buffer.getSample(0,0)+room)<1e-6 && buffer.getSample(0,1)==0 &&
-               std::abs(buffer.getSample(0,2)-firstReleaseSample)<1e-7,
-               "Peak Duck headroom, mute or default 5 ms recovery is wrong");
+        // Real audio: the bass is silent when the kick reaches it, after a
+        // lookahead fade-out, and the meter shows the mute.
+        processor->prepareToPlay(rate,256);
+        const int attack=int(std::round(2*.001*rate));
+        constexpr int kickStart=1024, length=4096;
+        std::vector<float> output;
+        for (int start=0;start<length;start+=256) {
+            juce::AudioBuffer<float> chunk(2,256);
+            for (int n=0;n<256;++n) {chunk.setSample(0,n,.25f);chunk.setSample(1,n,start+n>=kickStart?.5f:0.f);}
+            processor->processBlock(chunk,midi);
+            for (int n=0;n<256;++n) output.push_back(chunk.getSample(0,n));
+        }
+        ensure(output[size_t(kickStart+latency-attack-1)]==.25f && output[size_t(kickStart+latency)]==0.f &&
+               output[size_t(kickStart+latency-attack/2)]>0.f && output[size_t(kickStart+latency-attack/2)]<.25f,
+               "Peak Duck did not mute the bass when the kick reached it");
+        ensure(processor->duckReduction.load()>60.f,"Peak Duck meter does not show the mute");
         gui->refreshVisuals(clock+50);
-        ensure(gui->duckGr>=239.95f,"Peak Duck meter lost a one-sample mute");
-        const double endGain=-std::expm1(-(buffer.getNumSamples()-2)/(.005*rate));
-        ensure(std::abs(processor->duckReduction.load()+bassdeamon::db(endGain))<1e-5,
-               "Peak Duck end-of-block gain did not follow the default release");
+        ensure(gui->duckGr>59.f,"Peak Duck needle did not follow the mute");
 
-        peakAttack->slider.setValue(4,juce::sendNotificationSync);
-        peakRelease->slider.setValue(16,juce::sendNotificationSync);
-        processor->prepareToPlay(rate,256);
-        buffer.clear();
-        for (int n=0;n<256;++n) buffer.setSample(0,n,.25f);
-        for (int n=0;n<128;++n) buffer.setSample(1,n,.75f);
-        processor->processBlock(buffer,midi);
-        ensure(buffer.getSample(0,0)>.24f && buffer.getSample(0,127)<.13f &&
-               buffer.getSample(0,128)<.14f && buffer.getSample(0,255)>buffer.getSample(0,128),
-               "The Peak Duck controls did not change the real onset and recovery");
+        // Host bypass keeps the declared latency.
+        {
+            constexpr int size=1024;
+            juce::AudioBuffer<float> chunk(2,size);
+            for (int n=0;n<size;++n) {chunk.setSample(0,n,float(n+1)/size);chunk.setSample(1,n,0);}
+            processor->processBlockBypassed(chunk,midi);
+            juce::AudioBuffer<float> next(2,size);next.clear();
+            processor->processBlockBypassed(next,midi);
+            ensure(chunk.getSample(0,latency)==1.f/size && next.getSample(0,latency-1)==1.f &&
+                   next.getSample(0,0)==float(size-latency+1)/size && next.getSample(0,latency)==0.f,
+                   "Host bypass does not keep the Peak Duck latency");
+        }
 
-        set("duck.peakHold",8);set("duck.peakMaxCut",7);
+        set("duck.peakAttack",4);set("duck.peakRelease",16);set("duck.peakHold",8);set("duck.peakCeiling",-34.4f);
         juce::MemoryBlock peakState;
         processor->getStateInformation(peakState);
-        auto immediate=BassDeamonProcessor::getXmlFromBinary(peakState.getData(),int(peakState.getSize()));
-        ensure(bool(immediate),"Could not read Peak Duck preset");
-        for (auto* node=immediate->getFirstChildElement();node!=nullptr;) {
-            auto* next=node->getNextElement();
-            const auto id=node->getStringAttribute("id");
-            if (id=="duck.peakAttack" || id=="duck.peakRelease" || id=="duck.peakHold" || id=="duck.peakMaxCut")
-                immediate->removeChildElement(node,true);
-            node=next;
-        }
-        juce::MemoryBlock immediateState;
-        BassDeamonProcessor::copyXmlToBinary(*immediate,immediateState);
-        processor->setStateInformation(immediateState.getData(),int(immediateState.getSize()));
-        ensure(processor->parameters.getRawParameterValue("duck.peak")->load()==1 &&
-               processor->parameters.getRawParameterValue("duck.peakAttack")->load()==0 &&
-               processor->parameters.getRawParameterValue("duck.peakRelease")->load()==0 &&
-               processor->parameters.getRawParameterValue("duck.peakHold")->load()==0 &&
-               processor->parameters.getRawParameterValue("duck.peakMaxCut")->load()==bassdeamon::unlimitedPeakDuckCutDb,
-               "A previous Peak Duck preset inherited the new timings or depth cap");
+        // A Peak preset saved before the redesign: its old timings do not carry over.
+        auto previous=BassDeamonProcessor::getXmlFromBinary(peakState.getData(),int(peakState.getSize()));
+        ensure(bool(previous),"Could not read Peak Duck preset");
+        previous->setAttribute("schemaVersion",13);
+        juce::MemoryBlock previousState;
+        BassDeamonProcessor::copyXmlToBinary(*previous,previousState);
+        processor->setStateInformation(previousState.getData(),int(previousState.getSize()));
+        const auto peakValue=[&](const char* id){ return processor->parameters.getRawParameterValue(id)->load(); };
+        ensure(peakValue("duck.peak")==1 && std::abs(peakValue("duck.peakAttack")-2)<.001f &&
+               std::abs(peakValue("duck.peakRelease")-30)<.001f && std::abs(peakValue("duck.peakHold")-10)<.001f &&
+               std::abs(peakValue("duck.peakCeiling")+30)<.001f,
+               "A Peak Duck preset from before the redesign kept its old timings");
         processor->setStateInformation(legacyState.getData(),int(legacyState.getSize()));
         gui->refreshDisplayPage();
-        ensure(processor->parameters.getRawParameterValue("duck.peak")->load()==0 &&
-               std::abs(processor->parameters.getRawParameterValue("duck.peakCeiling")->load()+6)<.001f &&
-               std::abs(processor->parameters.getRawParameterValue("duck.peakRelease")->load()-5)<.0001f &&
+        ensure(peakValue("duck.peak")==0 &&
                gui->control("duck.amount")->isVisible() && gui->control("duck.attack")->isVisible() &&
                !peakAttack->isVisible() && !peakRelease->isVisible(),"Old sessions inherited the Peak Duck settings");
+        // Schema 11 Classic sessions reopened in Peak mode before 1.0.27.
+        {
+            auto schema11=BassDeamonProcessor::getXmlFromBinary(legacyState.getData(),int(legacyState.getSize()));
+            schema11->setAttribute("schemaVersion",11);
+            juce::MemoryBlock schema11State;
+            BassDeamonProcessor::copyXmlToBinary(*schema11,schema11State);
+            processor->setStateInformation(schema11State.getData(),int(schema11State.getSize()));
+            ensure(peakValue("duck.peak")==0 && peakValue("duck.on")==1,"A schema 11 Classic Duck session reopened in Peak mode");
+        }
         processor->setStateInformation(peakState.getData(),int(peakState.getSize()));
-        ensure(processor->parameters.getRawParameterValue("duck.peak")->load()==1 &&
-               std::abs(processor->parameters.getRawParameterValue("duck.peakAttack")->load()-4)<.001f &&
-               std::abs(processor->parameters.getRawParameterValue("duck.peakRelease")->load()-16)<.001f &&
-               std::abs(processor->parameters.getRawParameterValue("duck.peakHold")->load()-8)<.001f &&
-               std::abs(processor->parameters.getRawParameterValue("duck.peakMaxCut")->load()-7)<.001f &&
-               std::abs(processor->parameters.getRawParameterValue("duck.peakCeiling")->load()+12)<.001f,
+        ensure(peakValue("duck.peak")==1 && std::abs(peakValue("duck.peakAttack")-4)<.001f &&
+               std::abs(peakValue("duck.peakRelease")-16)<.001f && std::abs(peakValue("duck.peakHold")-8)<.001f &&
+               std::abs(peakValue("duck.peakCeiling")+34.4f)<.001f,
                "Peak Duck state did not round trip");
         processor->setStateInformation(originalState.getData(),int(originalState.getSize()));
         ensure(state.getRawParameterValue("duck.peak")->load()==0 &&
@@ -693,11 +692,9 @@ int interactionTests(){
            "POST shows a cut after Duck already brought the bass below the kick");
 
     set("duck.peak",1);
-    set("duck.peakCeiling",-3);
-    // Keep this residual-overlap fixture on instantaneous recovery: 5 ms
-    // Peak Duck can also clear one of its two deliberately close levels.
-    set("duck.peakAttack",0);set("duck.peakRelease",0);set("duck.peakHold",0);
-    set("duck.peakMaxCut",float(bassdeamon::unlimitedPeakDuckCutDb));
+    // A sustained key below Threshold keeps the gate open: Unmask still
+    // sees both deliberately close levels.
+    set("duck.peakCeiling",0);
     set("unmask.kickReferenceHz",55);
     for (int b = 0; b < 560; ++b) {
         for (int n = 0; n < 256; ++n) {

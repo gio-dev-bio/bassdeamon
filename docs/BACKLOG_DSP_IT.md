@@ -51,3 +51,13 @@ L'audit di base aveva superato 717 casi di segnale e 24 transizioni. I 90 casi d
 - CPU misurata in un container Linux (stereo, 48 kHz, buffer 128, Glue OFF, mediana di 5 prove da 18 s). Unmask OFF Legacy con Auto Focus: da 1,95% a 1,24% di un core (−37%). Direct: da 1,94% a 1,20%. Auto Focus spento: da 1,75% a 0,63% (−64%). Adaptive invariato (0,69%), Unmask ON invariato. Da ripetere su Intel e Apple Silicon nel profilo per modulo.
 - Confronto campione per campione con la versione precedente su 27 combinazioni (Legacy/Direct/Adaptive × Stereo/Mid/Side × Auto Focus/Hold/Manuale), con passaggi ON/OFF, OFF dentro il fade e silenzio. Prima fase ON identica, fasi OFF con scarto massimo 1,2e−7, nessun campione non finito. Alla riattivazione il picco sopra 2 kHz varia al massimo di +0,03 dB: nessuno scatto.
 - Nuovo test in `dsp_contracts`: OFF bit-exact dopo il fade, riattivazione senza scatti e taglio di nuovo attivo. Il test fallisce sulla versione precedente.
+
+## Peak Duck riprogettato: mute con lookahead
+
+- Prima il guadagno era ricalcolato a ogni campione dalla forma d'onda di kick e basso (modulazione ad anello). Con le impostazioni delle sessioni vecchie la distorsione armonica durante il colpo era circa il 23% (−12,6 dB). Il Ceiling in dBFS assoluti rendeva il taglio quasi on/off.
+- Ora Peak Duck spegne il basso mentre il kick è sopra Threshold e lo riaccende quando il kick scende 3 dB sotto (isteresi, niente chatter sulla coda). Controlli: Threshold (−60…0 dBFS), Attack, Hold, Release.
+- Il detector segue l'inviluppo di picco del kick, con un ponte di 12,5 ms fra le creste, quindi il gate non segue mai la forma d'onda.
+- Attack è un anticipo reale (minimo 1 ms): il plugin dichiara 10 ms di latenza fissa, anche in bypass, e il basso sfuma fino al silenzio esattamente quando il kick arriva. Le dissolvenze di uscita e di rientro sono a S, senza spigoli (nessun click). Release ha un minimo di 10 ms.
+- Render con kick a −19,6 dBFS, Threshold −34,4, Attack 2, Hold 0, Release 29: basso a zero dall'inizio del kick fino a circa 240 ms, poi rientra al 92% in 60 ms.
+- Le sessioni salvate prima dello schema 14 riportano i parametri Peak ai nuovi default (Threshold −30, Attack 2, Hold 10, Release 30) e conservano la modalità Classic/Peak. Corretto il caso in cui una sessione schema 11 con Duck classico si riapriva in modalità Peak.
+- [ ] Da verificare in Cubase: compensazione della latenza, ascolto su loop reali.
