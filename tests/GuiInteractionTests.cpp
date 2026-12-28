@@ -43,8 +43,8 @@ int interactionTests(){
         ensure(state.getRawParameterValue("duck.peak")->load()==1 &&
                state.getRawParameterValue("duck.on")->load()==0,
                "A fresh instance must start with Peak Duck selected and Duck off");
-        ensure(std::abs(state.getRawParameterValue("duck.peakAttack")->load()-5)<.0001f &&
-               std::abs(state.getRawParameterValue("duck.peakRelease")->load()-30)<.0001f &&
+        ensure(std::abs(state.getRawParameterValue("duck.peakAttack")->load()-10)<.0001f &&
+               std::abs(state.getRawParameterValue("duck.peakRelease")->load()-80)<.0001f &&
                std::abs(state.getRawParameterValue("duck.peakHold")->load()-10)<.0001f &&
                std::abs(state.getRawParameterValue("duck.peakCeiling")->load()+24)<.0001f,
                "A fresh instance has incorrect Peak Duck parameter defaults");
@@ -146,13 +146,13 @@ int interactionTests(){
                gui->control("duck.amount")->isVisible(),
                "Classic button did not select Classic Duck");
         gui->duckPeak.onClick();
-        set("duck.peakCeiling",-12);
+        set("duck.peakCeiling",-24);
         auto* peakAttack=static_cast<BassDeamonEditor::Knob*>(gui->control("duck.peakAttack"));
         auto* peakRelease=static_cast<BassDeamonEditor::Knob*>(gui->control("duck.peakRelease"));
         ensure(processor->parameters.getRawParameterValue("duck.peak")->load()==1 &&
                gui->control("duck.peakCeiling")->isVisible() && !gui->control("duck.amount")->isVisible() &&
                peakAttack->isVisible() && peakRelease->isVisible() && gui->control("duck.peakHold")->isVisible() &&
-               std::abs(peakAttack->slider.getValue()-5)<.0001 && std::abs(peakRelease->slider.getValue()-30)<.0001 &&
+               std::abs(peakAttack->slider.getValue()-10)<.0001 && std::abs(peakRelease->slider.getValue()-80)<.0001 &&
                !gui->control("duck.attack")->isVisible() && !gui->control("duck.multiband")->isVisible(),
                "Peak Duck did not expose Threshold, Attack, Hold and Release");
         ensure(peakAttack->slider.getSliderStyle()==juce::Slider::RotaryHorizontalVerticalDrag &&
@@ -202,22 +202,15 @@ int interactionTests(){
         // A Peak preset saved before the redesign: its old timings do not carry over.
         auto previous=BassDeamonProcessor::getXmlFromBinary(peakState.getData(),int(peakState.getSize()));
         ensure(bool(previous),"Could not read Peak Duck preset");
-        previous->setAttribute("schemaVersion",13);
+        previous->setAttribute("schemaVersion",15);
         juce::MemoryBlock previousState;
         BassDeamonProcessor::copyXmlToBinary(*previous,previousState);
         processor->setStateInformation(previousState.getData(),int(previousState.getSize()));
         const auto peakValue=[&](const char* id){ return processor->parameters.getRawParameterValue(id)->load(); };
-        ensure(peakValue("duck.peak")==1 && std::abs(peakValue("duck.peakAttack")-5)<.001f &&
-               std::abs(peakValue("duck.peakRelease")-30)<.001f && std::abs(peakValue("duck.peakHold")-10)<.001f &&
+        ensure(peakValue("duck.peak")==1 && std::abs(peakValue("duck.peakAttack")-10)<.001f &&
+               std::abs(peakValue("duck.peakRelease")-80)<.001f && std::abs(peakValue("duck.peakHold")-10)<.001f &&
                std::abs(peakValue("duck.peakCeiling")+24)<.001f,
                "A Peak Duck preset from before the redesign kept its old timings");
-        // Schema 14 stored Threshold in dBFS: only that value is reset.
-        previous->setAttribute("schemaVersion",14);
-        BassDeamonProcessor::copyXmlToBinary(*previous,previousState);
-        processor->setStateInformation(previousState.getData(),int(previousState.getSize()));
-        ensure(std::abs(peakValue("duck.peakCeiling")+24)<.001f && std::abs(peakValue("duck.peakAttack")-4)<.001f &&
-               std::abs(peakValue("duck.peakRelease")-16)<.001f && std::abs(peakValue("duck.peakHold")-8)<.001f,
-               "A 1.0.28 session did not keep its Peak Duck timings with the default Threshold");
         processor->setStateInformation(legacyState.getData(),int(legacyState.getSize()));
         gui->refreshDisplayPage();
         ensure(peakValue("duck.peak")==0 &&

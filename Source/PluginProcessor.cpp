@@ -706,7 +706,7 @@ void BassDeamonProcessor::applyAutoMix() {
 }
 
 void BassDeamonProcessor::getStateInformation(juce::MemoryBlock& dest) {
-    auto state = parameters.copyState(); state.setProperty("schemaVersion", 15, nullptr);
+    auto state = parameters.copyState(); state.setProperty("schemaVersion", 16, nullptr);
     state.setProperty("phaseReferenceHz",phaseReferenceHz.load(),nullptr);
     state.setProperty("phaseProcessingReferenceHz",phaseProcessingReferenceHz.load(),nullptr);
     state.setProperty("phaseReferenceAutomatic",phaseReferenceAutomatic.load(),nullptr);
@@ -727,7 +727,7 @@ void BassDeamonProcessor::setStateInformation(const void* data, int bytes) {
     const bool switchingAB = restoreKeepsAudio.exchange(false);
     cancelAutoMix();
     if (auto xml = getXmlFromBinary(data, bytes)) {
-        if (xml->hasTagName(parameters.state.getType()) && xml->getIntAttribute("schemaVersion", 1) <= 15) {
+        if (xml->hasTagName(parameters.state.getType()) && xml->getIntAttribute("schemaVersion", 1) <= 16) {
             invalidatePhaseCheck();
             discardPhaseLearn();
             discardKickEqLearn();
@@ -799,15 +799,12 @@ void BassDeamonProcessor::setStateInformation(const void* data, int bytes) {
                 for(size_t i=70;i<ids.size();++i){
                     if(juce::String(ids[i])=="duck.peak")continue;
                     auto* p=parameters.getParameter(ids[i]);p->setValueNotifyingHost(p->getDefaultValue());}
-            // Schema 14 redesigned Peak Duck (envelope detector, threshold,
-            // lookahead): earlier Peak timings and limits do not carry over.
-            if(xml->getIntAttribute("schemaVersion",1)<14)
+            // Schema 16: Threshold is the start of the ducking, from 0 dB (none),
+            // with slower default fades. Earlier Peak settings, made for a mute
+            // at an absolute level, do not carry over.
+            if(xml->getIntAttribute("schemaVersion",1)<16)
                 for(const char* id:{"duck.peakCeiling","duck.peakAttack","duck.peakRelease","duck.peakHold"}){
                     auto* p=parameters.getParameter(id);p->setValueNotifyingHost(p->getDefaultValue());}
-            // Schema 15 measures Threshold from the peak of each kick. A level
-            // in dBFS cannot be converted without knowing that peak.
-            if(xml->getIntAttribute("schemaVersion",1)<15){
-                auto* p=parameters.getParameter("duck.peakCeiling");p->setValueNotifyingHost(p->getDefaultValue());}
             if (xml->getIntAttribute("schemaVersion", 1) < 13) {
                 auto* bands = parameters.getParameter("unmask.bands");
                 bands->setValueNotifyingHost(bands->getDefaultValue());

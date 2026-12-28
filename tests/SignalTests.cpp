@@ -24,11 +24,11 @@ std::complex<double> noiseBin(const std::vector<float>& samples, int rate, doubl
     return component;
 }
 
-// Peak Duck: the bass is muted from the onset of the kick until its tail has
-// fallen by Threshold below the peak of that hit, with a lookahead fade-out (Attack), Hold and a smooth fade-in (Release).
+// Peak Duck: the bass drops by how far the kick stands above Threshold, from
+// nothing at 0 dB to silence at -18 dB, with a lookahead fade-out (Attack), Hold and a smooth fade-in (Release).
 void verifyPeakDuck() {
     Settings defaults;
-    if (defaults.duckPeakAttackMs!=5 || defaults.duckPeakReleaseMs!=30 || defaults.duckPeakHoldMs!=10 ||
+    if (defaults.duckPeakAttackMs!=10 || defaults.duckPeakReleaseMs!=80 || defaults.duckPeakHoldMs!=10 ||
         defaults.duckPeakCeilingDb!=-24)
         throw std::runtime_error("Incorrect default Peak Duck settings");
     Settings base=defaults;
@@ -83,6 +83,24 @@ void verifyPeakDuck() {
         std::fill(step.k.begin()+hit,step.k.begin()+hitEnd,.5f);
         const auto gainAt=[&](const Signal& wet,int i){ return wet.l[size_t(i)]/.25; };
 
+        // Threshold: nothing at 0 dB, bit for bit, then deeper and deeper.
+        {
+            double last=1;
+            for (const double threshold : {0.,-3.,-6.,-9.,-12.,-15.,-18.}) {
+                Settings settings=base;
+                settings.duckPeakCeilingDb=threshold;
+                const auto wet=process(step,&step.k,&step.k,2,31,settings);
+                const double g=gainAt(wet,hit+rate/100);
+                if (threshold==0.) {
+                    for (int i=0;i<total-latency;++i)
+                        if (gainAt(wet,i)!=1.) throw std::runtime_error("Peak Duck changes the bass with Threshold at 0 dB");
+                } else if (g>=last || (threshold==-18. ? g!=0. : g<=0.) || (threshold==-3. && g<.9) ||
+                           (threshold==-9. && std::abs(g-.5)>1e-6))
+                    throw std::runtime_error("Peak Duck depth does not follow Threshold");
+                last=g;
+            }
+        }
+
         // The level of the kick does not move the mute, down to -60 dBFS,
         // where the sidechain counts as silent.
         {
@@ -101,7 +119,7 @@ void verifyPeakDuck() {
         // fades out before the kick and back in along a smooth curve.
         for (const double attackMs : {0.,2.,5.,10.}) {
             Settings settings=base;
-            settings.duckPeakCeilingDb=-12;
+            settings.duckPeakReleaseMs=30;
             settings.duckPeakAttackMs=attackMs;
             const auto wet=process(step,&step.k,&step.k,2,31,settings);
             const auto partitioned=process(step,&step.k,&step.k,2,509,settings);
@@ -179,8 +197,7 @@ void verifyPeakDuck() {
         }
     }
     // Accents: loud and soft hits mute the bass for the same time, and the bass
-    // stays below -20 dB until the kick is about Threshold below its own peak, so the
-    // two never overlap at a level where their phase would matter.
+    // stays below -20 dB until the kick has lost its body.
     for (const double root : {32.,50.,65.}) for (const double decay : {.03,.05,.08}) {
         Engine engine;
         engine.prepare(rate,bassdeamon::peakDuckLookaheadMs);
@@ -204,7 +221,7 @@ void verifyPeakDuck() {
             while (bass[size_t(n)]<.025f && n<(hit+1)*beat) ++n;
             const double returned=double(n-latency-hit*beat)/rate;
             shortest=std::min(shortest,returned);longest=std::max(longest,returned);
-            if (bassdeamon::db(envelope(returned))>-24.5) throw std::runtime_error("Peak Duck returns the bass over the kick tail");
+            if (bassdeamon::db(envelope(returned))>-12.) throw std::runtime_error("Peak Duck returns the bass over the kick tail");
         }
         if (longest-shortest>.002) throw std::runtime_error("Accents change the length of the Peak Duck mute");
         if (longest>decay*3.454+.1) throw std::runtime_error("Peak Duck returns the bass too late after the kick");

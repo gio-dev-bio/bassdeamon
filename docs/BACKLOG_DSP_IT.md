@@ -86,3 +86,11 @@ CPU nel container Linux, un core, stereo 48 kHz / 128, prima → dopo: impostazi
 - Attack di default 5 ms (prima 2), sempre in anticipo sul colpo. Residuo sopra 4 kHz da −84 a −91 dB.
 - Schema 15: le sessioni precedenti conservano Attack, Hold e Release e riportano Threshold al default, perché un valore in dBFS non è convertibile.
 - [ ] Da ascoltare in Cubase.
+
+## 1.0.31: Peak Duck graduale, Threshold da 0 dB
+
+- Richiesta di Giorgio dopo la 1.0.30: troppo violento, e Threshold deve arrivare a 0 (nessun effetto) invece di fermarsi a −6.
+- Il basso scende in base a quanto il kick supera Threshold (sempre rispetto al picco del colpo): 0 dB nessun effetto, bit per bit; −6 circa −2,6 dB; −9 −6 dB; −12 −11,7 dB; da −18 in giù silenzio. Risale seguendo la coda.
+- Default: Threshold −24, Attack 10 ms, Hold 10 ms, Release 80 ms. Residuo sopra 4 kHz da −91 a −100 dB.
+- Schema 16: le sessioni precedenti riportano ai default i quattro valori di Peak Duck.
+- [ ] Da ascoltare in Cubase.
