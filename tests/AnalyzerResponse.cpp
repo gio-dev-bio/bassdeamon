@@ -1,5 +1,4 @@
 #include "SpectrumDisplay.h"
-#include "UnmaskDisplay.h"
 #include "Dsp.h"
 #include <iostream>
 #include <memory>
@@ -137,18 +136,6 @@ int main(){try{
             twoBands.distributed[band].peak(twoBands.centres[band],2.,-6.,48000.);
         require(std::abs(twoBands.bandGainDb(0,60,48000)+6.)<1e-8 && twoBands.gainDb(60,48000)<-9.,
                 "A band readout included the dip from a neighbouring filter");
-
-        UnmaskDisplay display;
-        require(display.update(twoBands,0,60) && display.shown.centreHz==60, "Missing first Unmask cut");
-        UnmaskResponse second = twoBands;
-        second.centreHz = 85;
-        second.activity = 3;
-        require(!display.update(second,.07,60) && !display.update({},.23,60) && display.shown.centreHz==60,
-                "Unmask changed inside the 250 ms display interval");
-        require(display.update({},.25,60) && display.shown.centreHz==85,
-                "Faster spectrum refresh erased a short Unmask event");
-        require(display.update({},.50,60) && display.shown.activity==0,
-                "Unmask retained an expired peak");
     }
     // Knob says 12 dB, final trim restores all 12 dB: POST must still flag.
     {

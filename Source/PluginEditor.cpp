@@ -40,7 +40,12 @@ void stageTitle(juce::Graphics& g, Stage stage, juce::Rectangle<float> area, flo
     console::text(g,stageNames[index],area.withTrimmedLeft(badgeWidth+8),fontSize,enabled?console::cream:console::muted);
 }
 
-void paintReductionMeter(juce::Graphics& g,float x,float y,float reduction,int fullScale,bool raw) {
+// Fixed part of a gain-reduction meter: bezel, dial, scale and screws.
+juce::Point<float> reductionMark(float x,float y,float width,float reduction,int fullScale) {
+    const float normal=1.f-2.f*std::sqrt(std::clamp(reduction/float(fullScale),0.f,1.f));
+    return {x+normal*width*.365f,y+30+normal*normal*8};
+}
+void paintMeterFace(juce::Graphics& g,float x,float y,int fullScale,bool raw) {
     juce::Graphics::ScopedSaveState position(g);
     const float width=raw?224.f:187.f;
     const juce::Rectangle<float> meter(x-width*.5f,y,width,68.f);
@@ -62,10 +67,7 @@ void paintReductionMeter(juce::Graphics& g,float x,float y,float reduction,int f
     g.fillRoundedRectangle(dial,3);
     { juce::Graphics::ScopedSaveState meterClip(g);
     g.reduceClipRegion(dial.toNearestInt());
-    const auto mark=[fullScale,x,y,width](float reduction) {
-        const float normal=1.f-2.f*std::sqrt(std::clamp(reduction/float(fullScale),0.f,1.f));
-        return juce::Point<float>(x+normal*width*.365f,y+30+normal*normal*8);
-    };
+    const auto mark=[&](float reduction) { return reductionMark(x,y,width,reduction,fullScale); };
     juce::Path scale;
     scale.startNewSubPath(mark(float(fullScale)));
     for (int i=fullScale-1;i>=0;--i) scale.lineTo(mark(float(i)));
@@ -80,8 +82,28 @@ void paintReductionMeter(juce::Graphics& g,float x,float y,float reduction,int f
                       juce::Justification::centred);
     }
     console::text(g,"GAIN REDUCTION",{meter.getX(),y+4,width,14},12,console::ink,juce::Justification::centred);
+    }
+    if(raw) {
+        for(float sx:{meter.getX()+1,meter.getRight()-1})
+            for(float sy:{meter.getY()+1,meter.getBottom()-1}) {
+                g.setColour(juce::Colour(0xff161b1c));g.fillEllipse(sx-4,sy-4,8,8);
+                g.setGradientFill(juce::ColourGradient(juce::Colour(0xffd6d4c8),sx-2,sy-3,
+                    juce::Colour(0xff4c5254),sx+2,sy+3,false));g.fillEllipse(sx-2.5f,sy-2.5f,5,5);
+                g.setColour(juce::Colour(0xff202423));g.drawLine(sx-1.3f,sy-1,sx+1.3f,sy+1,1);
+            }
+    }
+}
+
+// Moving part: needle and numeric readout.
+void paintMeterNeedle(juce::Graphics& g,float x,float y,float reduction,int fullScale,bool raw) {
+    juce::Graphics::ScopedSaveState position(g);
+    const float width=raw?224.f:187.f;
+    const juce::Rectangle<float> meter(x-width*.5f,y,width,68.f);
+    const auto dial=meter.reduced(2);
+    {
+    g.reduceClipRegion(dial.toNearestInt());
     const juce::Point<float> pivot(meter.getCentreX(),dial.getBottom()-8.f);
-    const auto tip=mark(reduction);
+    const auto tip=reductionMark(x,y,width,reduction,fullScale);
     const auto direction=(tip-pivot)/tip.getDistanceFrom(pivot);
     const juce::Point<float> shoulder(-direction.y,direction.x);
     juce::Path needle;
@@ -99,15 +121,6 @@ void paintReductionMeter(juce::Graphics& g,float x,float y,float reduction,int f
     const auto readout=reduction>=60.f?juce::String("MUTE"):juce::String(displayedDb,1)+" dB";
     console::text(g,readout,{meter.getRight()-70,readoutY,61,18},12,console::ink,
                   juce::Justification::centredRight);
-    }
-    if(raw) {
-        for(float sx:{meter.getX()+1,meter.getRight()-1})
-            for(float sy:{meter.getY()+1,meter.getBottom()-1}) {
-                g.setColour(juce::Colour(0xff161b1c));g.fillEllipse(sx-4,sy-4,8,8);
-                g.setGradientFill(juce::ColourGradient(juce::Colour(0xffd6d4c8),sx-2,sy-3,
-                    juce::Colour(0xff4c5254),sx+2,sy+3,false));g.fillEllipse(sx-2.5f,sy-2.5f,5,5);
-                g.setColour(juce::Colour(0xff202423));g.drawLine(sx-1.3f,sy-1,sx+1.3f,sy+1,1);
-            }
     }
 }
 
@@ -250,7 +263,7 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     face.addAndMakeVisible(spectrumPre);
     face.addAndMakeVisible(spectrumPost);
     spectrumPre.setTooltip("Show the input spectrum of bass and sidechain kick.");
-    spectrumPost.setTooltip("Show the processed bass and sidechain above. The lower graph shows the strongest Unmask snapshot before Auto Gain. Thin lines show individual filters and the brighter line shows their combined cut.");
+    spectrumPost.setTooltip("Show the processed bass and sidechain above. The bright slice is the bass UNMASK is removing right now. The lower graph shows the same cut in dB: solid shape now, outline for the last hit.");
     const auto selectSpectrum=[this](int mode){
         // Local display state only. No host gesture, APVTS/audio parameter or
         // DSP state change, and no synchronous FFT when switching pictures.
@@ -268,7 +281,6 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
         if(!spectrumHold.getToggleState()){
             spectrumDisplay.reset();
             unmaskDisplay.clear();
-            unmaskPathDirty=true;
         }
         face.repaint();
     };
@@ -567,7 +579,7 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
     if(auto* c=getConstrainer()) c->setFixedAspectRatio(1200.0/870.0);
     setSize(1080,783);
     refreshVisuals(juce::Time::getMillisecondCounterHiRes());
-    startTimerHz(60);
+    startTimerHz(30);
 }
 BassDeamonEditor::~BassDeamonEditor() {
     stopTimer();
@@ -593,6 +605,9 @@ BassDeamonEditor::Knob& BassDeamonEditor::addKnob(const char* id,const char* nam
 void BassDeamonEditor::addChoice(const char* id,const juce::StringArray& values,juce::Rectangle<int> bounds){
     auto c=std::make_unique<Choice>();c->box.addItemList(values,1);c->box.setBounds(bounds);c->box.setComponentID(id);
     face.addAndMakeVisible(c->box);c->attachment=std::make_unique<State::ComboBoxAttachment>(processor.parameters,id,c->box);choices.push_back(std::move(c));
+}
+juce::Rectangle<int> BassDeamonEditor::meterArea(int index) {
+    return {panelLeft+panelStride*index+(panelWidth-232)/2,537,232,78};
 }
 juce::Component* BassDeamonEditor::control(const char* id) {
     for (auto* child : face.getChildren())
@@ -783,6 +798,7 @@ void BassDeamonEditor::layoutMain() {
 void BassDeamonEditor::refreshDisplayPage() {
     const bool analyzerPage=!showScope && !showPhaseAdvanced;
     const bool scopePage=showScope && !showPhaseAdvanced;
+    analyzerPageVisible.store(analyzerPage,std::memory_order_relaxed);
     const bool checkPage=scopePage && phaseCheckButton.getToggleState();
     if (phaseCheckEnabled.exchange(checkPage)!=checkPage) {
         processor.invalidatePhaseCheck();
@@ -1008,10 +1024,27 @@ void BassDeamonEditor::paintConsole(juce::Graphics& g) {
         g.setColour(juce::Colour(0xffa5a59c).withAlpha(.65f));
         g.drawLine(244,626,244,721,.8f);
     }
-    paintReductionMeter(g,panelLeft+panelWidth*.5f,542,glueGr,20,raw);
+    const float meterScale=std::clamp(physical,.5f,4.f);
+    const auto reductionMeter=[&](size_t index,float reduction,int fullScale) {
+        const float x=float(panelLeft+panelStride*int(index))+panelWidth*.5f;
+        const auto area=meterArea(int(index)).toFloat();
+        if (!g.clipRegionIntersects(area.toNearestInt())) return;
+        auto& cached=meterFaces[index];
+        if (!cached.image.isValid() || cached.scale!=meterScale || cached.fullScale!=fullScale || cached.raw!=raw) {
+            cached.scale=meterScale;cached.fullScale=fullScale;cached.raw=raw;
+            cached.image=juce::Image(juce::Image::ARGB,juce::roundToInt(area.getWidth()*meterScale),
+                                     juce::roundToInt(area.getHeight()*meterScale),true);
+            juce::Graphics face(cached.image);
+            face.addTransform(juce::AffineTransform::translation(-area.getX(),-area.getY()).scaled(meterScale));
+            paintMeterFace(face,x,542,fullScale,raw);
+        }
+        g.drawImageTransformed(cached.image,juce::AffineTransform::scale(1.f/meterScale).translated(area.getX(),area.getY()));
+        paintMeterNeedle(g,x,542,reduction,fullScale,raw);
+    };
+    reductionMeter(0,glueGr,20);
     const bool peakDuck=processor.parameters.getRawParameterValue("duck.peak")->load()>.5f;
-    paintReductionMeter(g,panelLeft+panelStride+panelWidth*.5f,542,duckGr,peakDuck?60:int(bassdeamon::maxDuckDepthDb),raw);
-    if (!showUnmaskAdvanced) paintReductionMeter(g,panelLeft+2*panelStride+panelWidth*.5f,542,processor.unmaskReduction.load(),24,raw);
+    reductionMeter(1,duckGr,peakDuck?60:int(bassdeamon::maxDuckDepthDb));
+    if (!showUnmaskAdvanced) reductionMeter(2,unmaskGr,24);
     console::text(g,"ATTACK",{266,timingAttackY-19,100,19},12,console::muted);
     console::text(g,"RELEASE",{266,timingReleaseY-19,100,19},12,console::muted);
     const int timing=int(processor.parameters.getRawParameterValue("glue.timing")->load());
@@ -1074,118 +1107,218 @@ std::array<double,2> BassDeamonEditor::spectrumLimits() const {
 }
 void BassDeamonEditor::paintSpectrum(juce::Graphics& g) {
     const bool post = spectrumIsPost();
-    const juce::Colour bassBlue(skin.isRaw()?0xff08d8f0:0xff8faef1);
-    g.setColour(juce::Colour(skin.isRaw()?0xff06161c:0xff181a18));
-    g.fillRoundedRectangle(72,166,1070,22,3);
-    const auto legend = [&](const juce::String& label, float x, juce::Colour colour, bool dashed=false) {
-        g.setColour(colour);
-        if (dashed) {
-            g.drawLine(x,177,x+9,177,2);
-            g.drawLine(x+14,177,x+23,177,2);
-        } else {
-            g.drawLine(x,177,x+23,177,2);
-        }
-        console::text(g,label,{x+32,166,140,22},15,colour);
-    };
-    legend(post?"BASS POST":"BASS PRE",88,bassBlue);
-    legend("KICK",340,juce::Colour(skin.isRaw()?0xffffae12:0xffd59666));
-    legend("KICK EQ",600,eqTrace,true);
-    if (post) {
-        legend("UNMASK TOTAL",794,unmaskTrace);
-        legend("BANDS",1000,unmaskTrace.withAlpha(.66f));
+    // Grid, scales and legend change only with the view: draw them once.
+    const auto limits=spectrumLimits();
+    const float scale=std::clamp(g.getInternalContext().getPhysicalPixelScaleFactor(),.5f,4.f);
+    const bool showEq=kickEqTraceVisible();
+    const SpectrumLayerKey key{limits[0],limits[1],scale,unmaskLaneRange(),post,skin.isRaw(),showEq};
+    if (!spectrumLayer.isValid() || !(key==spectrumLayerKey)) {
+        spectrumLayerKey=key;
+        spectrumLayer=juce::Image(juce::Image::ARGB,juce::roundToInt(spectrumArea.getWidth()*scale),
+                                  juce::roundToInt(spectrumArea.getHeight()*scale),true);
+        juce::Graphics layer(spectrumLayer);
+        layer.addTransform(juce::AffineTransform::translation(-spectrumArea.getX(),-spectrumArea.getY()).scaled(scale));
+        paintSpectrumLayer(layer,key);
     }
-    console::text(g,"RATE",{408,136,48,26},13,console::muted);
-    console::text(g,"FROM",{799,136,48,26},13,console::muted);
-    console::text(g,"TO",{995,136,25,26},13,console::muted);
-    const int clashes = paintSpectrumPlot(g,{72,190,1070,post?108.f:160.f},post);
+    g.drawImageTransformed(spectrumLayer,juce::AffineTransform::scale(1.f/scale)
+                                             .translated(spectrumArea.getX(),spectrumArea.getY()));
+    const int clashes = paintSpectrumPlot(g,post);
     const juce::String status = !spectrumDisplay.ready ? "COLLECTING AUDIO"
         : !post ? "COLLISIONS SHOWN IN POST"
         : !spectrumDisplay.residualReady ? "WAITING FOR PROCESSED AUDIO"
-        : clashes > 0 ? juce::String(clashes) + (clashes==1?" RESIDUAL BAND":" RESIDUAL BANDS") + " / 30-250 Hz"
-        : "NO SIGNIFICANT RESIDUAL";
+        : clashes > 0 ? juce::String(clashes) + (clashes==1?" CONFLICT LEFT":" CONFLICTS LEFT") + " WITH THE KICK"
+        : "NO CONFLICT LEFT WITH THE KICK";
     const juce::String comparison = processor.compareDry.load() ? "  /  DRY AUDITION" : "";
-    console::text(g,status+comparison,{72,433,410,14},13,console::muted);
+    console::text(g,status+comparison,{72,430,410,15},13,console::muted);
 }
 
-int BassDeamonEditor::paintSpectrumPlot(juce::Graphics& g,juce::Rectangle<float> plot,bool post) {
-    const auto limits=spectrumLimits();const double minimum=limits[0],maximum=limits[1];
-    // Log-like bass zoom preserves a usable zero-Hz endpoint.
-    const double start = std::log1p(minimum/20);
-    const double span = std::log1p(maximum/20)-start;
-    const auto fx=[&](double hz){return plot.getX()+float((std::log1p(hz/20)-start)/span)*plot.getWidth();};
-    const auto fy=[&](float level){return plot.getBottom()-juce::jlimit(0.f,1.f,(level+96)/96)*plot.getHeight();};
-    g.setColour(juce::Colour(skin.isRaw()?0xff03141d:0xff11151a));
+bool BassDeamonEditor::kickEqTraceVisible() const {
+    const auto value=[&](const char* id){return processor.parameters.getRawParameterValue(id)->load();};
+    return value("kickEq.on")>.5f && value("global.on")>.5f && !processor.compareDry.load()
+        && value("kickEq.frequency")>=30 && value("kickEq.cut")>0;
+}
+
+// The scale follows the ATTENUATION knob, never the signal, so the depth of a
+// cut can be compared from one hit to the next.
+double BassDeamonEditor::unmaskLaneRange() const {
+    const double limit=processor.parameters.getRawParameterValue("unmask.attenuation")->load();
+    // Neighbouring bands add up a little beyond the setting: leave room for it.
+    return limit<=6.01 ? 8. : limit<=12.01 ? 16. : limit<=18.01 ? 24. : 32.;
+}
+
+namespace {
+constexpr float spectrumFloorPre=-96, spectrumFloorPost=-72;
+const juce::Rectangle<float> prePlot{72,190,1070,206}, postPlot{72,190,1070,112}, unmaskLane{72,312,1070,94};
+juce::Colour bassColour(bool raw) { return juce::Colour(raw?0xff57b8ff:0xff8faef1); }
+juce::Colour kickColour(bool raw) { return juce::Colour(raw?0xffffae12:0xffd59666); }
+
+// Log-like bass zoom with a usable zero-Hz endpoint.
+struct SpectrumAxis {
+    explicit SpectrumAxis(std::array<double,2> limits)
+        : start(std::log1p(limits[0]/20)), span(std::log1p(limits[1]/20)-start) {}
+    float x(double hz) const { return postPlot.getX()+float((std::log1p(hz/20)-start)/span)*postPlot.getWidth(); }
+    double start, span;
+};
+float laneY(double cutDb, double range) {
+    return unmaskLane.getY()+float(std::clamp(-cutDb/range,0.,1.))*(unmaskLane.getHeight()-4);
+}
+}
+
+void BassDeamonEditor::paintSpectrumLayer(juce::Graphics& g,const SpectrumLayerKey& key) {
+    const SpectrumAxis axis({key.minimum,key.maximum});
+    const auto plot=key.post?postPlot:prePlot;
+    const float floor=key.post?spectrumFloorPost:spectrumFloorPre;
+    g.setColour(juce::Colour(key.raw?0xff06161c:0xff181a18));
+    g.fillRoundedRectangle(72,166,1070,22,3);
+    float legendX=88;
+    const auto legend=[&](const juce::String& label, juce::Colour colour, bool filled, bool dashed=false) {
+        g.setColour(colour);
+        if (dashed) {
+            g.drawLine(legendX,177,legendX+9,177,2);
+            g.drawLine(legendX+14,177,legendX+23,177,2);
+        } else if (filled) g.fillRoundedRectangle(legendX,171,23,12,2);
+        else g.drawLine(legendX,177,legendX+23,177,2);
+        console::text(g,label,{legendX+31,166,220,22},14,colour);
+        legendX+=31+float(label.length())*9.6f+34;
+    };
+    legend(key.post?"BASS OUT":"BASS IN",bassColour(key.raw),false);
+    legend("KICK",kickColour(key.raw),false);
+    if (key.post) legend("REMOVED BY UNMASK",unmaskTrace,true);
+    if (key.showEq) legend("KICK EQ",eqTrace,false,true);
+    console::text(g,"RATE",{408,136,48,26},13,console::muted);
+    console::text(g,"FROM",{799,136,48,26},13,console::muted);
+    console::text(g,"TO",{995,136,25,26},13,console::muted);
+    console::text(g,"dBFS",{27,170,42,15},11,console::muted,juce::Justification::centredRight);
+
+    g.setColour(juce::Colour(key.raw?0xff03141d:0xff11151a));
     g.fillRect(plot);
-    for(int level:{-96,-72,-48,-24,0}){
-        const float y=fy(float(level));
+    const float step=key.post?18.f:24.f;
+    for (float level=0;level>=floor-.5f;level-=step) {
+        const float y=plot.getY()+plot.getHeight()*level/floor;
         g.setColour(console::cream.withAlpha(.11f));
         g.drawHorizontalLine(juce::roundToInt(y),plot.getX(),plot.getRight());
-        console::text(g,juce::String(level),{plot.getX()-38,y-7,33,14},12,console::muted,juce::Justification::centredRight);
+        console::text(g,juce::String(int(level)),{plot.getX()-38,y-7,33,14},12,console::muted,juce::Justification::centredRight);
     }
-    const auto cutPlot=post ? plot.withY(310).withHeight(77) : plot;
-    console::text(g,"dBFS",{27,173,42,15},11,console::muted,juce::Justification::centredRight);
+    if (key.post) {
+        g.setColour(juce::Colour(key.raw?0xff062023:0xff142323));
+        g.fillRect(unmaskLane);
+        for (int line=0;line<=4;++line) {
+            const double level=line==0?0.:-key.range*line/4;
+            const float y=laneY(level,key.range);
+            g.setColour(line==0?unmaskTrace.withAlpha(.55f):console::cream.withAlpha(.11f));
+            g.drawHorizontalLine(juce::roundToInt(y),unmaskLane.getX(),unmaskLane.getRight()+3);
+            console::text(g,juce::String(level,level==std::round(level)?0:1),
+                          {unmaskLane.getRight()+4,y-7,29,14},11,console::muted,juce::Justification::centredLeft);
+        }
+        console::text(g,"CUT",{27,unmaskLane.getY()-2,42,14},11,unmaskTrace,juce::Justification::centredRight);
+        console::text(g,"dB",{27,unmaskLane.getY()+11,42,14},11,unmaskTrace,juce::Justification::centredRight);
+    }
+    const float bottom=key.post?unmaskLane.getBottom():plot.getBottom();
     float lastTick=plot.getX()-64;
-    for(double hz:{0.,20.,30.,40.,50.,60.,80.,100.,150.,200.,300.,500.,750.,1000.,1500.,2000.,3000.,5000.,7500.,10000.,15000.,20000.}){
-        if(hz<minimum||hz>maximum)continue;
-        const float x=fx(hz);
-        if(x-lastTick<59)continue;
+    for (double hz:{0.,20.,30.,40.,50.,60.,80.,100.,150.,200.,300.,500.,750.,1000.,1500.,2000.,3000.,5000.,7500.,10000.,15000.,20000.}) {
+        if (hz<key.minimum||hz>key.maximum) continue;
+        const float x=axis.x(hz);
+        if (x-lastTick<59) continue;
         lastTick=x;
         g.setColour(console::cream.withAlpha(.10f));
         g.drawVerticalLine(juce::roundToInt(x),plot.getY(),plot.getBottom());
-        console::text(g,juce::String(int(hz))+" Hz",{x-29,cutPlot.getBottom()+2,58,16},12,
-                      console::muted,juce::Justification::centred);
+        if (key.post) g.drawVerticalLine(juce::roundToInt(x),unmaskLane.getY(),unmaskLane.getBottom());
+        console::text(g,juce::String(int(hz))+" Hz",{x-29,bottom+3,58,16},12,console::muted,juce::Justification::centred);
     }
-    const juce::Colour bassBlue(0xff8faef1),red(0xffff655a);
-    const auto& selected=post?visualPost:visualPre;
-    const double binWidth=displaySampleRate/bassdeamon::RelationAnalyzer::fftSize;
+}
+
+int BassDeamonEditor::paintSpectrumPlot(juce::Graphics& g,bool post) {
     using Analyzer=bassdeamon::RelationAnalyzer;
+    using Display=bassdeamon::UnmaskDisplay;
+    constexpr size_t points=Display::points;
+    const auto limits=spectrumLimits();
+    const double minimum=limits[0],maximum=limits[1];
+    const SpectrumAxis axis(limits);
+    const bool raw=skin.isRaw();
+    const auto plot=post?postPlot:prePlot;
+    const float floor=post?spectrumFloorPost:spectrumFloorPre;
+    const auto columnX=[&](size_t i){return plot.getX()+plot.getWidth()*float(i)/float(points-1);};
+    const auto levelY=[&](float level){return plot.getY()+plot.getHeight()*juce::jlimit(0.f,1.f,level/floor);};
+    unmaskDisplay.setAxis(minimum,maximum,displaySampleRate);
+
+    // One level per column: smooth interpolation where a bin spans several
+    // columns, the strongest bin where a column spans several bins.
+    const double binWidth=displaySampleRate/Analyzer::fftSize;
+    const auto columns=[&](const Analyzer::Spectrum& values) {
+        std::array<float,points> result;
+        const auto at=[&](long bin){return values[size_t(std::clamp(bin,0l,long(values.size())-1))];};
+        for (size_t i=0;i<points;++i) {
+            const double position=unmaskDisplay.frequency(i)/binWidth;
+            const long bin=long(std::floor(position));
+            const float t=float(position-double(bin));
+            const float a=at(bin-1),b=at(bin),c=at(bin+1),d=at(bin+2);
+            float level=b+.5f*t*(c-a+t*(2*a-5*b+4*c-d+t*(3*(b-c)+d-a)));
+            level=std::clamp(level,std::min(b,c),std::max({a,b,c,d}));
+            const double half=.5*(unmaskDisplay.frequency(std::min(i+1,points-1))-unmaskDisplay.frequency(i>0?i-1:0))/binWidth*.5;
+            for (long n=long(std::ceil(position-half));n<=long(std::floor(position+half));++n) level=std::max(level,at(n));
+            result[i]=level;
+        }
+        return result;
+    };
+    const auto curve=[&](const auto& yAt) {
+        juce::Path path;
+        path.preallocateSpace(int(points)*3+16);
+        path.startNewSubPath(columnX(0),yAt(0));
+        for (size_t i=1;i<points;++i) path.lineTo(columnX(i),yAt(i));
+        return path;
+    };
+    const auto fillBelow=[&](juce::Path path,juce::Colour colour,float strength) {
+        path.lineTo(plot.getRight(),plot.getBottom());
+        path.lineTo(plot.getX(),plot.getBottom());
+        path.closeSubPath();
+        g.setGradientFill(juce::ColourGradient(colour.withAlpha(.42f*strength),0,plot.getY(),
+                                               colour.withAlpha(.10f*strength),0,plot.getBottom(),false));
+        g.fillPath(path);
+    };
+    const bool traced=spectrumDisplay.ready;
+    const bool showUnmask=post && traced && unmaskShown;
+    const auto kickLevels=columns(traced?spectrumDisplay.trace[2]:visualKick);
+    auto bassLevels=columns(!traced?(post?visualPost:visualPre)
+                            :showUnmask?spectrumDisplay.trace[3]:spectrumDisplay.trace[post?1:0]);
+    const auto uncutLevels=bassLevels;
+    // The spectrum is an average over a third of a second and cannot follow a
+    // hit. The filters can: apply the cut in use now to the bass spectrum.
+    if (showUnmask) for (size_t i=0;i<points;++i) bassLevels[i]+=unmaskDisplay.live[i];
+
+    int activeRegions=0;
+    Analyzer::CollisionBand strongest;
+    float strongestRank=-121;
     const auto& paired=spectrumDisplay.paired;
     const auto levelsAt=[&](size_t bin) {
         if (bin<Analyzer::readoutBins) return spectrumDisplay.eventLevels[bin];
         return Analyzer::LevelTriplet{paired[0][bin],paired[1][bin],paired[2][bin]};
     };
-    int activeRegions=0;
-    Analyzer::CollisionBand strongest;
-    float strongestRank=-121;
     {
         juce::Graphics::ScopedSaveState clip(g);
         g.reduceClipRegion(plot.toNearestInt());
-        for(int trace=0;trace<2;++trace){
-            const auto& values=spectrumDisplay.ready
-                ? spectrumDisplay.trace[trace==0?2:(post?1:0)]
-                : (trace==0?visualKick:selected);
-            const auto colour=trace==0?juce::Colour(skin.isRaw()?0xffffae12:0xffd59666):bassBlue;
-            juce::Path curve;
-            const size_t first=size_t(std::max(0.,std::floor(minimum/binWidth)));
-            const size_t last=std::min(values.size()-1,size_t(std::ceil(maximum/binWidth)));
-            curve.startNewSubPath(fx(first*binWidth),fy(values[first]));
-            // Retain the strongest bin per screen column, keeping the draw
-            // cost bounded when the view is zoomed to the whole spectrum.
-            for (size_t b=first+1;b<=last;) {
-                const int column=int(fx(b*binWidth));
-                size_t peak=b++;
-                while (b<=last && int(fx(b*binWidth))==column) {
-                    if (values[b]>values[peak]) peak=b;
-                    ++b;
-                }
-                curve.lineTo(fx(peak*binWidth),fy(values[peak]));
-            }
-            if (last>first) curve.lineTo(fx(last*binWidth),fy(values[last]));
-            auto fill=curve;
-            fill.lineTo(fx(last*binWidth),plot.getBottom());
-            fill.lineTo(fx(first*binWidth),plot.getBottom());
-            fill.closeSubPath();
-            g.setGradientFill(juce::ColourGradient(colour.withAlpha(.40f),0,plot.getY(),
-                                                  colour.withAlpha(.09f),0,plot.getBottom(),false));
-            g.fillPath(fill);
-            g.setColour(colour.withAlpha(.92f));
-            g.strokePath(curve,juce::PathStrokeType(1.45f));
+        const auto kickPath=curve([&](size_t i){return levelY(kickLevels[i]);});
+        fillBelow(kickPath,kickColour(raw),.8f);
+        g.setColour(kickColour(raw).withAlpha(.92f));
+        g.strokePath(kickPath,juce::PathStrokeType(1.4f));
+        const auto bassPath=curve([&](size_t i){return levelY(bassLevels[i]);});
+        fillBelow(bassPath,bassColour(raw),1.f);
+        const bool cutting=showUnmask && unmaskDisplay.deepest()<-.05;
+        if (cutting) {
+            // The slice UNMASK is taking out of the bass at this moment.
+            auto slice=curve([&](size_t i){return levelY(uncutLevels[i]);});
+            for (size_t i=points;i-->0;) slice.lineTo(columnX(i),levelY(bassLevels[i]));
+            slice.closeSubPath();
+            g.setColour(unmaskTrace.withAlpha(.85f));
+            g.fillPath(slice);
         }
+        g.setColour(bassColour(raw));
+        g.strokePath(bassPath,juce::PathStrokeType(1.7f));
         if (post && spectrumDisplay.residualReady) {
+            const juce::Colour red(0xffff655a);
             Analyzer::visitCollisionBands(spectrumDisplay.maskPost,paired[1],displaySampleRate,minimum,maximum,
                 [&](const Analyzer::CollisionBand& region) {
                     ++activeRegions;
-                    const float x=fx(region.hz), y=fy(paired[1][region.peak]);
+                    const float x=axis.x(region.hz), y=levelY(paired[1][region.peak]);
                     const auto accent=region.strength>=.65f ? red : console::amber;
                     g.setColour(accent.withAlpha(.30f));
                     g.drawVerticalLine(juce::roundToInt(x),y,plot.getBottom());
@@ -1200,163 +1333,120 @@ int BassDeamonEditor::paintSpectrumPlot(juce::Graphics& g,juce::Rectangle<float>
                 });
         }
     }
-    const double eqHz=processor.parameters.getRawParameterValue("kickEq.frequency")->load();
-    const double eqCut=processor.parameters.getRawParameterValue("kickEq.cut")->load();
-    const bool showEq=processor.parameters.getRawParameterValue("kickEq.on")->load()>.5f
-        && processor.parameters.getRawParameterValue("global.on")->load()>.5f
-        && !processor.compareDry.load() && eqHz>=30 && eqCut>0;
-    if (post || showEq) {
-        const auto& response=unmaskDisplay.shown;
-        const auto centres=response.bandCentres();
-        const double limit=processor.parameters.getRawParameterValue("unmask.attenuation")->load();
-        double maximumCut=std::max(limit,showEq?eqCut:0.);
-        std::array<double, bassdeamon::maxUnmaskBands> cuts{};
-        if (post) {
-            for (size_t band=0; band<centres.size(); ++band) {
-                if (centres[band] <= 0) continue;
-                cuts[band]=response.bandGainDb(band,centres[band],displaySampleRate);
-                maximumCut=std::max(maximumCut,-cuts[band]);
-            }
-        }
-        const bool multipleCuts=std::count_if(cuts.begin(),cuts.end(),[](double db){return db<-.05;})>1;
-        if (post && (unmaskPathDirty || unmaskPathLimits!=limits)) {
-            unmaskTotalPath.clear();
-            unmaskTotalPeak=0;
-            if (multipleCuts) {
-                const int width=int(cutPlot.getWidth());
-                for (int i=0;i<=width;++i) {
-                    const double hz=20*std::expm1(start+span*i/width);
-                    const double cut=response.gainDb(hz,displaySampleRate);
-                    unmaskTotalPeak=std::max(unmaskTotalPeak,-cut);
-                    const float x=cutPlot.getX()+float(i);
-                    if (i==0) unmaskTotalPath.startNewSubPath(x,float(cut));
-                    else unmaskTotalPath.lineTo(x,float(cut));
-                }
-            }
-        }
-        // The per-band ceiling determines the usual scale. Expand it only
-        // when neighbouring filters combine to exceed that range.
-        maximumCut=std::max(maximumCut,post?unmaskTotalPeak:0.);
-        const double range=!post ? 24. : maximumCut<=6.01 ? 6. : maximumCut<=12.01 ? 12.
-                           : 12.*std::ceil((maximumCut-.01)/12.);
-        const float top=cutPlot.getY()+5;
-        const float depth=cutPlot.getHeight()-10;
-        const auto gainY=[&](double change) {
-            return top+float(std::clamp(-change/range,0.,1.))*depth;
-        };
-        if (post) {
-            g.setColour(juce::Colour(skin.isRaw()?0xff062023:0xff142323));
-            g.fillRect(cutPlot);
-        }
-        console::text(g,"dB",{post?27.f:plot.getRight()+2,post?top-7:173.f,25,15},11,
-                      post?unmaskTrace:console::muted,juce::Justification::centred);
-        for (int step=0; step<=4; ++step) {
-            const double level=step==0 ? 0. : -range*step/4;
-            const float y=gainY(level);
-            g.setColour(console::cream.withAlpha(step==0?.26f:.12f));
-            g.drawHorizontalLine(juce::roundToInt(y),post?cutPlot.getX():cutPlot.getRight()-4,cutPlot.getRight()+3);
-            console::text(g,juce::String(level,level==std::round(level)?0:1),
-                          {cutPlot.getRight()+4,y-7,25,14},11,console::muted,juce::Justification::centred);
-        }
-
-        const auto responsePath=[&](const auto& gainAt, int segments, double centreHz=0.) {
-            juce::Path curve;
-            for (int i=0;i<=segments;++i) {
-                const double fraction=double(i)/segments;
-                const double hz=20*std::expm1(start+span*fraction);
-                const float x=plot.getX()+float(fraction)*plot.getWidth();
-                if (i==0) {
-                    curve.startNewSubPath(x,gainY(gainAt(hz)));
-                } else {
-                    if (centreHz>minimum && centreHz<maximum && centreHz<=hz) {
-                        curve.lineTo(fx(centreHz),gainY(gainAt(centreHz)));
-                        centreHz=0;
-                    }
-                    curve.lineTo(x,gainY(gainAt(hz)));
-                }
-            }
-            return curve;
-        };
-        {
-            juce::Graphics::ScopedSaveState clip(g);
-            g.reduceClipRegion(cutPlot.toNearestInt());
-            if (showEq) {
-                const double amplitude=std::pow(10.,-eqCut/40);
-                const double halfRateAngle=bassdeamon::pi/displaySampleRate;
-                const double centre=std::tan(eqHz*halfRateAngle);
-                const auto eqPath=responsePath([&](double hz) {
-                    const double ratio=std::tan(hz*halfRateAngle)/centre;
-                    const double real=1-ratio*ratio;
-                    const double damping=ratio*ratio/9.;
-                    const double power=real*real;
-                    return 10*std::log10((power+damping*amplitude*amplitude)/(power+damping/(amplitude*amplitude)));
-                },240,eqHz);
-                constexpr float dashes[]{7,4};
-                juce::Path dashed;
-                juce::PathStrokeType(2).createDashedStroke(dashed,eqPath,dashes,2);
-                g.setColour(eqTrace);
-                g.fillPath(dashed);
-            }
-            if (post) {
-                if (unmaskPathDirty || unmaskPathLimits!=limits || unmaskPathDepth!=range) {
-                    unmaskPathLimits=limits;
-                    unmaskPathDepth=range;
-                    unmaskPathDirty=false;
-                    for (size_t band=0; band<centres.size(); ++band) {
-                        unmaskPaths[band].clear();
-                        if (cuts[band] >= -.05) continue;
-                        unmaskPaths[band]=responsePath([&](double hz) {
-                            return response.bandGainDb(band,hz,displaySampleRate);
-                        },int(plot.getWidth()),centres[band]);
-                    }
-                }
-                if (multipleCuts) {
-                    g.setColour(unmaskTrace);
-                    const auto transform=juce::AffineTransform::scale(1.f,-depth/float(range)).translated(0,top);
-                    g.strokePath(unmaskTotalPath,juce::PathStrokeType(2.f),transform);
-                }
-                for (size_t band=0; band<centres.size(); ++band) {
-                    if (unmaskPaths[band].isEmpty()) continue;
-                    g.setColour(unmaskTrace.withAlpha(multipleCuts?.5f:1.f));
-                    g.strokePath(unmaskPaths[band],juce::PathStrokeType(1.4f));
-                    if (centres[band] < minimum || centres[band] > maximum) continue;
-                    const float x=fx(centres[band]), y=gainY(cuts[band]);
-                    g.setColour(unmaskTrace);
-                    g.fillEllipse(x-3,y-3,6,6);
-                }
-            }
-        }
-        if (post) {
-            const auto mode=response.mode==bassdeamon::UnmaskStereoMode::mid ? "MID"
-                          : response.mode==bassdeamon::UnmaskStereoMode::side ? "SIDE" : "";
-            juce::String limitText="MAX "+juce::String(-limit,1)+" dB / BAND";
-            if (*mode != 0) limitText+="  "+juce::String(mode);
-            console::text(g,limitText,{72,407,216,21},13,console::muted);
-            std::array<size_t, bassdeamon::maxUnmaskBands> order{0,1,2,3};
-            std::sort(order.begin(),order.end(),[&](size_t a,size_t b){return centres[a]<centres[b];});
-            float x=288;
-            for (size_t band : order) {
-                if (cuts[band]>=-.05) continue;
-                g.setColour(unmaskTrace.withAlpha(.12f));
-                g.fillRoundedRectangle(x,407,204,21,3);
-                console::text(g,juce::String(centres[band],1)+" Hz    "+juce::String(cuts[band],1)+" dB",
-                              {x+8,407,188,21},14,unmaskTrace,juce::Justification::centred);
-                x+=212;
-            }
-            if (x==288) console::text(g,"NO ACTIVE UNMASK CUTS",{288,407,350,21},13,console::muted);
-        }
+    if (kickEqTraceVisible()) {
+        const double range=post?unmaskLaneRange():24.;
+        const double eqHz=processor.parameters.getRawParameterValue("kickEq.frequency")->load();
+        const double eqCut=processor.parameters.getRawParameterValue("kickEq.cut")->load();
+        const double amplitude=std::pow(10.,-eqCut/40), halfRateAngle=bassdeamon::pi/displaySampleRate;
+        const double centre=std::tan(eqHz*halfRateAngle);
+        const auto eqPath=curve([&](size_t i) {
+            const double ratio=std::tan(unmaskDisplay.frequency(i)*halfRateAngle)/centre;
+            const double real=1-ratio*ratio, damping=ratio*ratio/9., power=real*real;
+            const double cut=10*std::log10((power+damping*amplitude*amplitude)/(power+damping/(amplitude*amplitude)));
+            return post?laneY(cut,range):plot.getY()+4+float(-cut/range)*plot.getHeight();
+        });
+        constexpr float dashes[]{7,4};
+        juce::Path dashed;
+        juce::PathStrokeType(1.4f).createDashedStroke(dashed,eqPath,dashes,2);
+        g.setColour(eqTrace.withAlpha(post?.6f:1.f));
+        g.fillPath(dashed);
     }
+    if (post) paintUnmaskLane(g,showUnmask);
     if (activeRegions>0) {
         const auto formatDb=[](float value){
             return (value>=0?juce::String("+"):juce::String{})+juce::String(value,1)+" dB";
         };
         const auto [pre, after, kickDb]=levelsAt(strongest.peak);
+        juce::ignoreUnused(pre);
         const auto relation=after>-110 && kickDb>-110 ? formatDb(after-kickDb) : juce::String("--");
-        const auto delta=pre>-110 && after>-110 ? formatDb(after-pre) : juce::String("--");
-        const auto detail=juce::String(strongest.hz,1)+" Hz     BASS POST - KICK  "+relation+"     POST - PRE  "+delta;
-        console::text(g,detail,{487,433,655,14},13,console::cream,juce::Justification::centredRight);
+        console::text(g,juce::String(strongest.hz,1)+" Hz     BASS - KICK  "+relation,
+                      {487,430,655,15},13,console::cream,juce::Justification::centredRight);
     }
     return activeRegions;
+}
+
+// The lower graph hangs from 0 dB. The solid shape is the cut in use now, the
+// outline is the depth of the last hit, and each label names a band.
+void BassDeamonEditor::paintUnmaskLane(juce::Graphics& g,bool active) {
+    using Display=bassdeamon::UnmaskDisplay;
+    constexpr size_t points=Display::points;
+    const double range=unmaskLaneRange();
+    const SpectrumAxis axis(spectrumLimits());
+    const auto columnX=[&](size_t i){return unmaskLane.getX()+unmaskLane.getWidth()*float(i)/float(points-1);};
+    const auto hanging=[&](const std::array<float,points>& cuts) {
+        juce::Path path;
+        path.preallocateSpace(int(points)*3+16);
+        path.startNewSubPath(columnX(0),laneY(cuts[0],range));
+        for (size_t i=1;i<points;++i) path.lineTo(columnX(i),laneY(cuts[i],range));
+        return path;
+    };
+    const auto filled=[&](juce::Path path) {
+        path.lineTo(unmaskLane.getTopRight());
+        path.lineTo(unmaskLane.getTopLeft());
+        path.closeSubPath();
+        return path;
+    };
+    const bool held=active && *std::min_element(unmaskDisplay.held.begin(),unmaskDisplay.held.end())<-.05f;
+    unmaskLivePath.clear();
+    if (held) {
+        juce::Graphics::ScopedSaveState clip(g);
+        g.reduceClipRegion(unmaskLane.toNearestInt());
+        const auto heldPath=hanging(unmaskDisplay.held);
+        g.setColour(unmaskTrace.withAlpha(.13f));
+        g.fillPath(filled(heldPath));
+        g.setColour(unmaskTrace.withAlpha(.5f));
+        g.strokePath(heldPath,juce::PathStrokeType(1.f));
+        if (unmaskDisplay.deepest()<-.05) {
+            unmaskLivePath=hanging(unmaskDisplay.live);
+            g.setGradientFill(juce::ColourGradient(unmaskTrace.withAlpha(.35f),0,unmaskLane.getY(),
+                                                   unmaskTrace.withAlpha(.85f),0,unmaskLane.getBottom(),false));
+            g.fillPath(filled(unmaskLivePath));
+            g.setColour(unmaskTrace);
+            g.strokePath(unmaskLivePath,juce::PathStrokeType(2.f));
+        }
+    }
+    // Labels: strongest cut of the last second for each band, left to right,
+    // moved aside rather than drawn over each other.
+    const auto& response=unmaskDisplay.shown;
+    struct Label { double hz, cut; float x; };
+    std::array<Label,bassdeamon::maxUnmaskBands> labels{};
+    size_t count=0;
+    if (active) {
+        for (double hz : response.bandCentres()) {
+            if (hz<=0 || hz<spectrumLimits()[0] || hz>spectrumLimits()[1]) continue;
+            const double cut=response.gainDb(hz,displaySampleRate);
+            if (cut<-.05) labels[count++]={hz,cut,0};
+        }
+    }
+    constexpr float width=122, gap=6;
+    std::sort(labels.begin(),labels.begin()+long(count),[](const Label& a,const Label& b){return a.hz<b.hz;});
+    float edge=unmaskLane.getX()+4;
+    for (size_t i=0;i<count;++i) {
+        labels[i].x=std::max(edge,axis.x(labels[i].hz)+14);
+        edge=labels[i].x+width+gap;
+    }
+    float limit=unmaskLane.getRight()-4;
+    for (size_t i=count;i-->0;) {
+        labels[i].x=std::min(labels[i].x,limit-width);
+        limit=labels[i].x-gap;
+    }
+    for (size_t i=0;i<count;++i) {
+        const juce::Rectangle<float> box(labels[i].x,unmaskLane.getBottom()-23,width,19);
+        const float notch=axis.x(labels[i].hz);
+        g.setColour(unmaskTrace.withAlpha(.6f));
+        g.drawLine(notch,laneY(labels[i].cut,range),std::clamp(notch,box.getX(),box.getRight()),box.getCentreY(),1.f);
+        g.setColour(juce::Colour(0xf0062023));
+        g.fillRoundedRectangle(box,3);
+        g.setColour(unmaskTrace.withAlpha(.6f));
+        g.drawRoundedRectangle(box,3,1.f);
+        console::text(g,juce::String(juce::roundToInt(labels[i].hz))+" Hz   "+juce::String(labels[i].cut,1)+" dB",box,13,unmaskTrace,
+                      juce::Justification::centred);
+    }
+    if (held || count>0) return;
+    const bool on=processor.parameters.getRawParameterValue("unmask.on")->load()>.5f;
+    const auto idle=!on ? "UNMASK IS OFF" : !active ? "UNMASK MONITOR PAUSED"
+        : sidePeak<=.0003f ? "WAITING FOR THE KICK SIDECHAIN" : "NO CUT NEEDED: THE BASS IS NOT COVERING THE KICK";
+    console::text(g,idle,unmaskLane,14,console::muted,juce::Justification::centred);
 }
 void BassDeamonEditor::paintWave(juce::Graphics& g){
     const bool phaseCheckView=phaseCheckButton.getToggleState();
@@ -1586,6 +1676,10 @@ void BassDeamonEditor::timerCallback() {
     if (isTimerRunning() && !analysisThread.joinable()) {
         analysisThread=std::thread([this]{
             while (!stopAnalysis.load(std::memory_order_acquire)) {
+                if (editorHidden.load(std::memory_order_relaxed)) {
+                    juce::Thread::sleep(50);
+                    continue;
+                }
                 const auto then=juce::Time::getMillisecondCounterHiRes();
                 analyzeFrames(then);
                 publishAnalysis();
@@ -1595,6 +1689,14 @@ void BassDeamonEditor::timerCallback() {
             }
         });
     }
+    // A minimised or covered editor draws nothing: stop measuring for it too.
+    const auto* peer=getPeer();
+    const bool hidden=peer!=nullptr && (!isShowing() || peer->isMinimised());
+    editorHidden.store(hidden,std::memory_order_relaxed);
+    if (hidden) return;
+    // 30 frames a second follow every hit; go faster only when RATE asks for it.
+    const int frameRate=processor.analyzerRefreshHz()>30 ? 60 : 30;
+    if (isTimerRunning() && getTimerInterval()!=1000/frameRate) startTimerHz(frameRate);
     refreshVisuals(juce::Time::getMillisecondCounterHiRes());
 }
 
@@ -1613,6 +1715,7 @@ void BassDeamonEditor::analyzeFrames(double now) {
         analysisWasBypassed=bypassed;
         return;
     }
+    analyzer.setSpectrumEnabled(analyzerPageVisible.load(std::memory_order_relaxed));
     if (rate!=analyzer.sampleRate()) {
         analyzer.prepare(rate);
         ++analysisRevision;
@@ -1653,7 +1756,6 @@ void BassDeamonEditor::clearVisualAnalysis() {
     spectrumDisplay.reset();
     visualPre.fill(-120);visualPost.fill(-120);visualKick.fill(-120);
     unmaskDisplay.clear();
-    unmaskPathDirty=true;
     visibleScope={};
 }
 
@@ -1672,8 +1774,7 @@ void BassDeamonEditor::refreshVisuals(double clockMilliseconds) {
     const float duckPeak=processor.consumeDuckMeterPeak();
     duckGr=bypassed?0.f:std::max(duckPeak,duckGr*float(std::exp(-duckMeterElapsed/35.)));
     if (duckGr<.05f) duckGr=0;
-    if (duckGr!=previousDuck)
-        face.repaint(panelLeft+panelStride+(panelWidth-232)/2,538,232,76);
+    if (duckGr!=previousDuck) face.repaint(meterArea(1));
     const double currentRate=processor.analyzerRefreshHz();
     if (currentRate!=syncedRefreshHz) {
         syncedRefreshHz=currentRate;
@@ -1706,7 +1807,8 @@ void BassDeamonEditor::refreshVisuals(double clockMilliseconds) {
     }
     const auto revision=spectrumDisplay.revision;
     const bool wasReady=spectrumDisplay.ready;
-    const auto response=processor.consumeUnmaskResponse();
+    int unmaskBlocks=0;
+    const auto response=processor.consumeUnmaskResponse(&unmaskBlocks);
     const bool held=spectrumHold.getToggleState();
     if (!bypassed && !bypassChanged && !held)
         spectrumDisplay.pushAtRate(receivedFrame,received?1:0,clockMilliseconds*.001,currentRate);
@@ -1719,19 +1821,30 @@ void BassDeamonEditor::refreshVisuals(double clockMilliseconds) {
         const auto enabled=[&](const char* id){return processor.parameters.getRawParameterValue(id)->load()>.5f;};
         const bool showCuts=spectrumDisplay.ready && enabled("unmask.on") && !processor.compareDry.load()
             && !enabled("unmask.delta") && !(enabled("tube.on") && enabled("tube.audition"));
-        unmaskChanged=showCuts ? unmaskDisplay.update(response,clockMilliseconds*.001,currentRate)
-                               : unmaskDisplay.clear();
-        unmaskPathDirty=unmaskPathDirty||unmaskChanged;
+        const auto limits=spectrumLimits();
+        const bool axisChanged=unmaskDisplay.setAxis(limits[0],limits[1],displaySampleRate);
+        unmaskChanged=(showCuts ? unmaskDisplay.update(response,unmaskBlocks>0,clockMilliseconds*.001)
+                                : unmaskDisplay.clear()) || axisChanged || showCuts!=unmaskShown;
+        unmaskShown=showCuts;
     }
     const bool tracesChanged=!bypassed && !showScope && !showPhaseAdvanced &&
         !spectrumHold.getToggleState() && spectrumDisplay.advanceTrace(clockMilliseconds*.001);
-    if (bypassChanged || (showScope?scopeUpdated:showPhaseAdvanced || newFrame || tracesChanged || (unmaskChanged && spectrumIsPost())))
+    // The scope publishes a finished capture once per beat. Its live numbers
+    // (phase readings, learning progress) need ten updates a second at most.
+    const bool slowTick=clockMilliseconds-lastSlowPaint>=95 || clockMilliseconds<lastSlowPaint;
+    const bool scopeChanged=scopeUpdated && (visibleScope.completed!=paintedScopeCapture || slowTick);
+    if (bypassChanged) face.repaint(24,128,1152,320);
+    else if (showPhaseAdvanced ? slowTick : showScope && scopeChanged) {
+        paintedScopeCapture=visibleScope.completed;
         face.repaint(24,128,1152,320);
+    } else if (!showPhaseAdvanced && !showScope && (newFrame || tracesChanged || (unmaskChanged && spectrumIsPost())))
+        face.repaint(spectrumArea.toNearestInt());
+    if (slowTick) lastSlowPaint=clockMilliseconds;
     if (!bypassChanged && lastMetersPoll>=0 && clockMilliseconds>=lastMetersPoll &&
         clockMilliseconds-lastMetersPoll<30) return;
     lastMetersPoll=clockMilliseconds;
-    processor.refreshHistory();undoButton.setEnabled(processor.canUndo());redoButton.setEnabled(processor.canRedo());
-    cpuLabel.setText("DSP CPU "+juce::String(processor.cpuLoad.getLoadAsPercentage(),1)+"%  |  ANALYZER "+juce::String(analyzerMilliseconds,1)+" ms  |  OVR "+juce::String(processor.cpuLoad.getXRunCount()),juce::dontSendNotification);
+    processor.refreshHistoryIfChanged();undoButton.setEnabled(processor.canUndo());redoButton.setEnabled(processor.canRedo());
+    if (slowTick && ++cpuLabelTick%3==0) cpuLabel.setText("DSP CPU "+juce::String(processor.cpuLoad.getLoadAsPercentage(),1)+"%  |  ANALYZER "+juce::String(analyzerMilliseconds,1)+" ms  |  OVR "+juce::String(processor.cpuLoad.getXRunCount()),juce::dontSendNotification);
     const int timing=int(processor.parameters.getRawParameterValue("glue.timing")->load());
     refreshUnmaskControls();
     spectrumPre.setToggleState(!spectrumIsPost(),juce::dontSendNotification);
@@ -1767,8 +1880,39 @@ void BassDeamonEditor::refreshVisuals(double clockMilliseconds) {
         glueGr=sidePeak=0;
     }
     if (autoPanel.isVisible()) refreshAutoMix();
-    face.repaint(24,60,1152,66);
-    face.repaint(24,453,1152,409);
+    repaintChangedReadouts(slowTick);
+}
+
+// Every value drawn by the console itself has its own small area. Repainting
+// the two full-width bands instead redraws all knobs and switches above them,
+// thirty times a second, for a needle that moved.
+void BassDeamonEditor::repaintChangedReadouts(bool slowTick) {
+    const auto value=[&](const char* id){return processor.parameters.getRawParameterValue(id)->load();};
+    const auto changed=[](auto& last,auto now){if(last==now)return false;last=now;return true;};
+    // Needles resolve about a quarter of a pixel at 0.02 dB.
+    const auto level=[](float reduction){return int(std::lround(reduction*50));};
+    auto& p=painted;
+    if (changed(p.glue,level(glueGr))) face.repaint(meterArea(0));
+    unmaskGr=visualBypassed?0.f:processor.unmaskReduction.load();
+    if (!showUnmaskAdvanced && changed(p.unmask,level(unmaskGr))) face.repaint(meterArea(2));
+    if (slowTick) {
+        const auto tenth=[](float db){return int(std::lround(std::max(db,-99.f)*10));};
+        if (changed(p.input,tenth(inputDb))) face.repaint(193,69,241,24);
+        if (changed(p.output,tenth(outputDb))) face.repaint(449,69,241,24);
+        if (changed(p.peak,tenth(peak)*2+(clipFrames>0?1:0))) face.repaint(255,830,178,25);
+        if (changed(p.attack,tenth(processor.glueAttack.load())) | changed(p.release,tenth(processor.glueRelease.load())))
+            face.repaint(266,timingAttackY,100,timingReleaseY+26-timingAttackY);
+    }
+    if (changed(p.sidechain,sidePeak>.0003f)) face.repaint(44,830,172,25);
+    // Everything below changes only with a parameter or a learn status.
+    int path=processor.displayBypassed()?1:0;
+    for (const char* id:{"kickEq.on","glue.on","phase.on","tube.on","duck.on","unmask.on"}) path=path*2+(value(id)>.5f?1:0);
+    if (changed(p.signalPath,path)) face.repaint(24,102,1152,24);
+    const int eq=processor.kickEqStatus.load();
+    if (changed(p.kickEq,eq==1?1000+int(processor.kickEqProgress.load()*100):eq)) face.repaint(380,428,214,19);
+    int captions=int(value("glue.timing"));
+    for (const char* id:{"unmask.track","duck.peak","duck.timing","duck.multiband"}) captions=captions*4+int(value(id)+.5f);
+    if (changed(p.captions,captions)) face.repaint(24,503,1152,267);
 }
 
 

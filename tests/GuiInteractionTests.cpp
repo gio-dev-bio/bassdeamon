@@ -618,7 +618,7 @@ int interactionTests(){
     editor->spectrumPost.onClick();ensure(redInSpectrum()==0,"POST still paints red after real 20 dB cut");
     ensure(std::abs(editor->unmaskDisplay.shown.gainDb(75,48000)+20)<.2,
            "POST response snapshot did not receive the applied 20 dB filter");
-    ensure(!editor->unmaskPaths[0].isEmpty(),"POST does not paint the live UNMASK curve");
+    ensure(!editor->unmaskLivePath.isEmpty(),"POST does not paint the live UNMASK curve");
     editor->spectrumPre.onClick();ensure(redInSpectrum()==0,"PRE still reports a resolved collision");
     editor->spectrumHold.setToggleState(true,juce::dontSendNotification);
     set("unmask.on",0);

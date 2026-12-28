@@ -53,6 +53,39 @@ int main(int argc, char** argv) {
         p.selectAB(1); set(p, "phase.delay", 3.5f); p.selectAB(0);
         require(std::abs(p.parameters.getRawParameterValue("phase.delay")->load()-2.25f) < 0.001f, "A/B recall failed");
         juce::MemoryBlock state; p.getStateInformation(state);
+        {
+            // A/B compares settings on running audio: no gap and no click.
+            BassDeamonProcessor ab;
+            auto stereo = ab.getBusesLayout();
+            stereo.inputBuses.set(1, juce::AudioChannelSet::mono());
+            require(ab.setBusesLayout(stereo), "A/B layout rejected");
+            set(ab, "glue.on", 0); set(ab, "unmask.on", 0); set(ab, "tube.on", 1);
+            set(ab, "phase.on", 1); set(ab, "phase.angle", 90);
+            ab.prepareToPlay(48000, 128);
+            ab.selectAB(1); set(ab, "output.trim", -3); ab.selectAB(0);
+            juce::AudioBuffer<float> audio(3, 128);
+            float last = 0, step = 0, quietest = 1;
+            int position = 0;
+            for (int block = 0; block < 600; ++block) {
+                if (block > 100 && block % 40 == 0) ab.selectAB((block / 40) % 2);
+                for (int n = 0; n < 128; ++n, ++position) {
+                    const auto value = float(.5 * std::sin(2 * bassdeamon::pi * 60 * position / 48000.));
+                    audio.setSample(0, n, value); audio.setSample(1, n, value); audio.setSample(2, n, 0);
+                }
+                ab.processBlock(audio, midi);
+                float peak = 0;
+                for (int n = 0; n < 128; ++n) {
+                    const float value = audio.getSample(0, n);
+                    if (block > 100) step = std::max(step, std::abs(value - last));
+                    last = value;
+                    peak = std::max(peak, std::abs(value - audio.getSample(0, 0)));
+                }
+                if (block > 100) quietest = std::min(quietest, peak);
+            }
+            // The steepest slope of the sine itself is .0039 per sample.
+            std::cout << "A/B switch: largest step " << step << ", smallest block movement " << quietest << '\n';
+            require(step < .0045f && quietest > .02f, "A/B switch interrupts or clicks");
+        }
         BassDeamonProcessor restored; restored.setStateInformation(state.getData(), static_cast<int>(state.getSize()));
         require(restored.parameters.getRawParameterValue("phase.delay")->load() == 2.25f, "Delay state lost");
         require(restored.parameters.getRawParameterValue("phase.invert")->load() == 1, "Polarity state lost");

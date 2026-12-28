@@ -34,10 +34,11 @@ public:
     void loadStartingPoint(int preset);
     double analyzerRefreshHz() const noexcept { return visualAnalyzerHz.load(std::memory_order_relaxed); }
     void setAnalyzerRefreshHz(double hz) noexcept {
-        visualAnalyzerHz.store(float(std::isfinite(hz) ? std::round(std::clamp(hz,1.,60.) * 10) / 10 : 12.),
+        visualAnalyzerHz.store(float(std::isfinite(hz) ? std::round(std::clamp(hz,1.,60.) * 10) / 10 : 30.),
                                std::memory_order_relaxed);
     }
-    bassdeamon::UnmaskResponse consumeUnmaskResponse() noexcept;
+    // Strongest cut since the last call; `blocks` counts the measured callbacks.
+    bassdeamon::UnmaskResponse consumeUnmaskResponse(int* blocks = nullptr) noexcept;
     bool usesRawTheme() const noexcept { return rawTheme.load(std::memory_order_relaxed); }
     void setRawTheme(bool useRaw) noexcept { rawTheme.store(useRaw,std::memory_order_relaxed); }
     int spectrumView() const noexcept { return visualSpectrumView.load(std::memory_order_relaxed); }
@@ -84,6 +85,7 @@ public:
     bool undoEdit();
     bool redoEdit();
     void refreshHistory();
+    void refreshHistoryIfChanged();
     bool canUndo() const { return !historyResetRequested.load()&&undoManager.canUndo(); }
     bool canRedo() const { return !historyResetRequested.load()&&undoManager.canRedo(); }
     juce::UndoManager undoManager;
@@ -162,9 +164,11 @@ private:
     std::array<bassdeamon::UnmaskResponse, 128> responseFrames{};
     std::atomic<bool> rawTheme{true};
     std::atomic<int> visualSpectrumView{1};
-    std::atomic<float> visualAnalyzerHz{12};
+    std::atomic<float> visualAnalyzerHz{30};
     int abSlot = 0; // message-thread only; A/B survives editor close/reopen.
     std::atomic<bool> restoreRequested{false};
+    std::atomic<bool> restoreKeepsAudio{false};
+    std::atomic<int> historyDirty{2};
     std::atomic<bool> historyResetRequested{false};
     bool wasLearning = false, wasPlaying = false, wasBypassed = false;
     bool analysisInterrupted = true;

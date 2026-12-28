@@ -221,7 +221,12 @@ void BassDeamonProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     if (restoreRequested.exchange(false)) {
         bassdeamon::Engine::RuntimeState restored{};
         for (size_t i = 0; i < restored.size(); ++i) restored[i] = restoredRuntime[i].load();
-        engine.restoreRuntime(restored); engine.clearHistory(); wasLearning = false;
+        engine.restoreRuntime(restored);
+        // A/B compares two settings on running audio: clearing the filters,
+        // delay lines and the Duck gate there would be an audible click.
+        if (restoreKeepsAudio.exchange(false)) engine.cancelLearn();
+        else engine.clearHistory();
+        wasLearning = false;
         analysisInterrupted=true;
         phaseLearnResult.store(0); learnStatus.store(0);
     }
@@ -339,7 +344,7 @@ void BassDeamonProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
             analysisInterrupted=false;
         }
         // Fixed stack workspace handles host blocks larger than the prepare hint.
-        constexpr int chunkSize=256;std::array<std::array<float,chunkSize>,2> before{};
+        constexpr int chunkSize=256;std::array<std::array<float,chunkSize>,2> before{},uncut{};
         const int channels=bass.getNumChannels();
         std::array<bassdeamon::PhaseTap,chunkSize> phaseTap{};
         const bool phaseScope=phaseScopeEnabled.load(std::memory_order_relaxed) && settings.active && settings.phase && sideChannels>0;
@@ -351,9 +356,10 @@ void BassDeamonProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
             float* output[2]{};const float* reference[2]{};
             for(int c=0;c<channels;++c){output[c]=bass.getWritePointer(c)+offset;std::copy_n(output[c],count,before[size_t(c)].begin());}
             for(int c=0;c<sideChannels;++c)reference[c]=kick[c]+offset;
+            float* uncutOutput[2]{uncut[0].data(),uncut[1].data()};
             const bool wetAtStart = normalOutput && engine.hasWetOutput();
             engine.process(output,channels,sideChannels>0?reference:nullptr,sideChannels,count,settings,bpm,
-                           phaseScope?phaseTap.data():nullptr,normalOutput?&unmaskPeak:nullptr);
+                           phaseScope?phaseTap.data():nullptr,normalOutput?&unmaskPeak:nullptr,uncutOutput);
             peakDuckReduction=std::max(peakDuckReduction,float(engine.getMeters().duckPeakReductionDb));
             const bool wetOutput = wetAtStart && engine.hasWetOutput();
             // PRE and kick are read after the lookahead delay, aligned with POST.
@@ -362,6 +368,7 @@ void BassDeamonProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                 for(int c=0;c<2;++c){const int source=std::min(c,channels-1);
                     frame.pre[size_t(c)]=delayed?engine.delayedDry(source)[n]:before[size_t(source)][size_t(n)];
                     frame.post[size_t(c)]=output[source][n];
+                    frame.uncut[size_t(c)]=uncut[size_t(source)][size_t(n)];
                     if(sideChannels>0){const int key=std::min(c,sideChannels-1);
                         frame.kick[size_t(c)]=delayed?engine.delayedKick(key)[n]:reference[key][n];}}
                 frame.phaseValid=phaseScope;
@@ -372,7 +379,7 @@ void BassDeamonProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                 analysisQueue.push(frame);
             }
         }
-        if (unmaskPeak.centreHz > 0) pushUnmaskResponse(unmaskPeak);
+        if (bass.getNumSamples()>0) pushUnmaskResponse(unmaskPeak);
     }
     // Meter the actual Duck gain independently of the scope/FFT taps.
     // Preserve attacks that finish between editor refreshes.
@@ -443,9 +450,10 @@ void BassDeamonProcessor::pushUnmaskResponse(const bassdeamon::UnmaskResponse& r
     auto write = responseFifo.write(1);
     write.forEach([&](int index) { responseFrames[size_t(index)] = response; });
 }
-bassdeamon::UnmaskResponse BassDeamonProcessor::consumeUnmaskResponse() noexcept {
+bassdeamon::UnmaskResponse BassDeamonProcessor::consumeUnmaskResponse(int* blocks) noexcept {
     auto read = responseFifo.read(responseFifo.getNumReady());
     bassdeamon::UnmaskResponse strongest;
+    if (blocks != nullptr) *blocks = read.blockSize1 + read.blockSize2;
     read.forEach([&](int index) {
         strongest.keepStrongest(responseFrames[size_t(index)]);
     });
@@ -473,7 +481,7 @@ void BassDeamonProcessor::publishMeters() noexcept {
     for (size_t i = 0; i < runtime.size(); ++i) runtimeSnapshot[i].store(static_cast<float>(runtime[i]));
 }
 void BassDeamonProcessor::timerCallback() {
-    refreshHistory();
+    refreshHistoryIfChanged();
     updateAutoMix();
     if (kickEqCaptureState.load(std::memory_order_acquire) == CaptureState::ready) {
         const double hz = kickEqCapture.frequency();
@@ -714,6 +722,8 @@ void BassDeamonProcessor::getStateInformation(juce::MemoryBlock& dest) {
     if (auto xml = state.createXml()) copyXmlToBinary(*xml, dest);
 }
 void BassDeamonProcessor::setStateInformation(const void* data, int bytes) {
+    // Consumed by the next audio block; a session recall never inherits it.
+    const bool switchingAB = restoreKeepsAudio.exchange(false);
     cancelAutoMix();
     if (auto xml = getXmlFromBinary(data, bytes)) {
         if (xml->hasTagName(parameters.state.getType()) && xml->getIntAttribute("schemaVersion", 1) <= 14) {
@@ -825,6 +835,7 @@ void BassDeamonProcessor::setStateInformation(const void* data, int bytes) {
                 const double value = xml->getDoubleAttribute("runtime" + juce::String(static_cast<int>(i)), defaults[i]);
                 restoredRuntime[i].store(static_cast<float>(std::isfinite(value) ? value : defaults[i]));
             }
+            restoreKeepsAudio.store(switchingAB);
             restoreRequested.store(true);
             historyResetRequested.store(true);
         }
@@ -841,6 +852,7 @@ void BassDeamonProcessor::selectAB(int slot) {
     auto& target = abStates[static_cast<size_t>(slot)];
     if (target.getSize() == 0) target = abStates[static_cast<size_t>(abSlot)];
     const bool keepRawTheme = usesRawTheme();
+    restoreKeepsAudio.store(true);
     setStateInformation(target.getData(), static_cast<int>(target.getSize()));
     setRawTheme(keepRawTheme);
     abSlot = slot;
@@ -864,6 +876,7 @@ void BassDeamonProcessor::loadStartingPoint(int preset) {
     if (preset == 3) { set("unmask.attenuation",6);set("glue.amount", 0.2f); set("unmask.track", 0); set("unmask.frequency", 48); set("unmask.width", 0.35f); set("unmask.release", 220); }
     const bassdeamon::Engine::RuntimeState initial{-24, 2, 20, 180, 0, 0, 0, 75,0};
     for (size_t i = 0; i < initial.size(); ++i) restoredRuntime[i].store(static_cast<float>(initial[i]));
+    restoreKeepsAudio.store(false);
     restoreRequested.store(true);
     parameters.copyState();undoManager.beginNewTransaction();
 }
@@ -876,7 +889,17 @@ void BassDeamonProcessor::refreshHistory(){
 bool BassDeamonProcessor::undoEdit(){refreshHistory();return undoManager.undo();}
 bool BassDeamonProcessor::redoEdit(){refreshHistory();return undoManager.redo();}
 
+// Copying the 81-parameter tree 60 times a second is wasted work while nothing
+// moves. Two passes, because the tree adopts a new value after this listener.
+void BassDeamonProcessor::refreshHistoryIfChanged(){
+    if (historyResetRequested.load() || historyDirty.load(std::memory_order_acquire)>0) {
+        historyDirty.fetch_sub(historyDirty.load()>0?1:0,std::memory_order_acq_rel);
+        refreshHistory();
+    }
+}
+
 void BassDeamonProcessor::parameterValueChanged(int index,float value) {
+    historyDirty.store(2,std::memory_order_release);
     if (std::find(phaseCheckVisualParameters.begin(),phaseCheckVisualParameters.end(),index)==phaseCheckVisualParameters.end())
         invalidatePhaseCheck();
     // The host may stop invoking processBlock while the transport is idle.
