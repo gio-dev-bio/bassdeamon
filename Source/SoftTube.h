@@ -31,6 +31,11 @@ public:
                 sum+=kernel[i];
             }
             for(auto& c:kernel)c/=sum;
+            const size_t bankRatio=bank==0?2:4;
+            for(size_t phase=0;phase<bankRatio;++phase){
+                phases[bank][phase].fill(0);
+                for(size_t i=phase,tap=0;i<window;i+=bankRatio,++tap)phases[bank][phase][tap]=double(bankRatio)*kernel[i];
+            }
         }
         clear(); initialised=false;
     }
@@ -84,27 +89,18 @@ public:
             auto& state=channels[size_t(c)];const double dry=x[size_t(c)];
             state.low1=(1-sourcePole)*dry+sourcePole*state.low1;
             state.low2=(1-sourcePole)*state.low1+sourcePole*state.low2;
-            state.input[state.inHead]=state.low2;
+            // Both histories are written twice, half a buffer apart, so every
+            // FIR reads one contiguous newest-first run.
+            state.inHead=state.inHead==0?inputSize-1:state.inHead-1;
+            state.input[state.inHead]=state.input[state.inHead+inputSize]=state.low2;
             double down=0;
             for(size_t phase=0;phase<ratio;++phase){
-                double up=0;
-                size_t inputIndex=state.inHead;
-                for(size_t i=phase;i<window;i+=ratio){
-                    up+=ratio*coeff[i]*state.input[inputIndex];
-                    inputIndex=inputIndex==0?inputSize-1:inputIndex-1;
-                }
+                const double up=fir(phases[ratio==2?0:1][phase].data(),state.input.data()+state.inHead,inputSize);
                 const double curved=(std::tanh(drive*up+bias)-offset)/normal;
-                state.output[state.outHead]=curved-up;
-                if(phase==0){
-                    size_t outputIndex=state.outHead;
-                    for(size_t j=0;j<window;++j){
-                        down+=coeff[j]*state.output[outputIndex];
-                        outputIndex=outputIndex==0?window-1:outputIndex-1;
-                    }
-                }
-                if(++state.outHead==window)state.outHead=0;
+                state.outHead=state.outHead==0?taps-1:state.outHead-1;
+                state.output[state.outHead]=state.output[state.outHead+taps]=curved-up;
+                if(phase==0)down=fir(coeff.data(),state.output.data()+state.outHead,window);
             }
-            if(++state.inHead==inputSize)state.inHead=0;
             state.hp1=(1-highPole)*down+highPole*state.hp1;double added=down-state.hp1;
             state.hp2=(1-highPole)*added+highPole*state.hp2;added-=state.hp2;
             state.tone=(1-tonePole)*added+tonePole*state.tone;added=amount*state.tone;
@@ -116,7 +112,15 @@ public:
     }
 private:
     static constexpr size_t taps=49,inputSize=13;
-    struct Channel {std::array<double,inputSize> input{};std::array<double,taps> output{};
+    static double fir(const double* c,const double* x,size_t length) noexcept {
+        double a=0,b=0,d=0,e=0;size_t i=0;
+        for(;i+4<=length;i+=4){a+=c[i]*x[i];b+=c[i+1]*x[i+1];d+=c[i+2]*x[i+2];e+=c[i+3]*x[i+3];}
+        for(;i<length;++i)a+=c[i]*x[i];
+        return (a+d)+(b+e);
+    }
+    // Interpolation kernel split by output phase, gain included.
+    std::array<std::array<std::array<double,inputSize>,4>,2> phases{};
+    struct Channel {std::array<double,2*inputSize> input{};std::array<double,2*taps> output{};
         size_t inHead=0,outHead=0;double low1=0,low2=0,hp1=0,hp2=0,tone=0;};
     std::array<Channel,2> channels{};std::array<std::array<double,taps>,2> coefficients{};
     size_t ratio=4, requestedRatio=4;

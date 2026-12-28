@@ -226,7 +226,7 @@ int captureGui(const juce::File& output){
         return 1;
     }
     if (!save(output.getSiblingFile("GUI-Raw-Unmask-4-Bands.png"))) return 1;
-    if (gui->unmaskTotalPath.isEmpty()) {
+    if (gui->unmaskLivePath.isEmpty()) {
         std::cerr << "The RAW POST capture is missing the combined Unmask curve" << '\n';
         return 1;
     }

@@ -63,7 +63,24 @@ private:
     void updatePhaseRotation(double);
     double phaseSampleRate() const noexcept;
     void refreshUnmaskControls();
-    int paintSpectrumPlot(juce::Graphics&, juce::Rectangle<float>, bool post);
+    // Static part of the spectrum page, rendered at the physical resolution.
+    struct SpectrumLayerKey {
+        double minimum=0, maximum=0;
+        float scale=0;
+        double range=0;
+        bool post=false, raw=false, showEq=false;
+        bool operator==(const SpectrumLayerKey& o) const noexcept {
+            return minimum==o.minimum && maximum==o.maximum && scale==o.scale && range==o.range
+                && post==o.post && raw==o.raw && showEq==o.showEq;
+        }
+    };
+    void paintSpectrumLayer(juce::Graphics&, const SpectrumLayerKey&);
+    int paintSpectrumPlot(juce::Graphics&, bool post);
+    void paintUnmaskLane(juce::Graphics&, bool active);
+    bool kickEqTraceVisible() const;
+    double unmaskLaneRange() const;
+    void repaintChangedReadouts(bool slowTick);
+    static juce::Rectangle<int> meterArea(int index);
     void paintWave(juce::Graphics&);
     bool spectrumIsPost() const;
     std::array<double,2> spectrumLimits() const;
@@ -99,11 +116,23 @@ private:
     juce::Slider analyzerRefresh;
     double syncedRefreshHz = 0;
     bassdeamon::UnmaskDisplay unmaskDisplay;
-    std::array<juce::Path, bassdeamon::maxUnmaskBands> unmaskPaths;
-    std::array<double, 2> unmaskPathLimits{};
-    juce::Path unmaskTotalPath;
-    double unmaskTotalPeak = 0, unmaskPathDepth = 0;
-    bool unmaskPathDirty = true;
+    juce::Path unmaskLivePath;
+    bool unmaskShown = false;
+    float unmaskGr = 0;
+    const juce::Rectangle<float> spectrumArea{25,164,1150,283};
+    juce::Image spectrumLayer;
+    SpectrumLayerKey spectrumLayerKey;
+    struct MeterFace { juce::Image image; float scale=0; int fullScale=0; bool raw=false; };
+    std::array<MeterFace,3> meterFaces;
+    std::atomic<bool> analyzerPageVisible{true}, editorHidden{false};
+    double lastSlowPaint=-1000;
+    uint64_t paintedScopeCapture=0;
+    int cpuLabelTick=0;
+    // Last values drawn by the console, see repaintChangedReadouts().
+    struct Painted {
+        int glue=-1, unmask=-1, input=1, output=1, peak=1, attack=-1, release=-1, signalPath=-1, kickEq=-1, captions=-1;
+        bool sidechain=false;
+    } painted;
     bassdeamon::BeatScope visibleScope;
     float scopeScale=0; int scopeScaleQuiet=0, scopeScaleView=-1; uint64_t scopeScaleCapture=0;
     juce::ComboBox scopeChannel;

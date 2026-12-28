@@ -29,22 +29,30 @@ struct AgcSettings { bool enabled = false, locked = false; };
 enum class UnmaskStereoMode { stereo, mid, side };
 inline constexpr int maxUnmaskBands = 4;
 inline constexpr double maxDuckDepthDb = 24.;
-// Peak Duck mutes the bass while the kick is above Threshold and fades it
-// back in afterwards. Attack is lookahead: the fade-out completes when the
+// Peak Duck mutes the bass from the kick's onset to the end of its tail and
+// fades it back in afterwards. Threshold is that end, in dB below the peak of
+// the same hit, so the level of the kick does not move the return. From there
+// the bass rises along the rest of the tail: at once after a dry kick, slowly
+// after a long one. Attack is lookahead: the fade-out completes when the
 // kick reaches the (delayed) bass, never after it.
 inline constexpr double peakDuckLookaheadMs = 10.;
-inline constexpr double defaultPeakDuckCeilingDb = -30.;
+inline constexpr double defaultPeakDuckCeilingDb = -24.;
 inline constexpr double minimumPeakDuckThresholdDb = -60.;
-inline constexpr double defaultPeakDuckAttackMs = 2.;
+inline constexpr double maximumPeakDuckThresholdDb = -6.;
+inline constexpr double defaultPeakDuckAttackMs = 5.;
 inline constexpr double defaultPeakDuckReleaseMs = 30.;
 inline constexpr double defaultPeakDuckHoldMs = 10.;
 // The kick detector bridges the gaps between waveform crests (half a period
-// of a 40 Hz kick), so the gate never follows the kick waveform itself.
-inline constexpr double peakDuckCrestBridgeMs = 12.5;
+// of a 30 Hz kick), so the gate never follows the kick waveform itself.
+inline constexpr double peakDuckCrestBridgeMs = 17.;
 inline constexpr double peakDuckMinimumReleaseMs = 10.;
-// The bass reopens only once the kick is this far below Threshold, so a
-// decaying tail cannot chatter around the threshold.
-inline constexpr double peakDuckMuteHysteresisDb = 3.;
+// A new hit is a rise of 6 dB over the lowest level since the last one. It
+// must exceed -60 dBFS and lie within 40 dB of the recent hits.
+inline constexpr double peakDuckOnsetRise = 2.;
+// The bass is fully back when the tail is this far below Threshold.
+inline constexpr double peakDuckReturnDb = 12.;
+inline constexpr double peakDuckSilence = .001;
+inline constexpr double peakDuckOnsetRange = .01;
 // The bass always fades out before the kick, never in one step.
 inline constexpr double peakDuckMinimumAttackMs = 1.;
 
@@ -262,11 +270,15 @@ struct UnmaskResponse {
     }
 
     double gainDb(double frequency, double sampleRate) const noexcept {
-        if (wet <= 1e-5) return 0;
         const double angle = 2 * pi * frequency / sampleRate;
-        const std::complex<double> z{std::cos(angle), -std::sin(angle)};
+        return gainDbAt({std::cos(angle), -std::sin(angle)});
+    }
+
+    double gainDbAt(std::complex<double> z) const noexcept {
+        if (wet <= 1e-5) return 0;
         std::complex<double> legacy{1}, single{1};
-        if (direct < 1) for (const auto& band : distributed) legacy *= band.transfer(z);
+        if (direct < 1) for (const auto& band : distributed)
+            if (band.b0 != 1) legacy *= band.transfer(z);
         if (direct > 0) single = bell.transfer(z) * upperBell.transfer(z);
         return db(std::abs(1.0 + wet * ((1.0 - direct) * legacy + direct * single - 1.0)));
     }
@@ -281,15 +293,21 @@ public:
     double tick(double in, double out, AgcSettings s, double budgetDb) noexcept {
         input = follow(input, in, energyPole); output = follow(output, out, energyPole);
         if (s.enabled && !s.locked && in > 1e-10 && input > 1e-9 && output > 1e-9) {
-            const double target = std::clamp(10 * std::log10(input / output), -3.0, 3.0);
+            // The 400 ms energy ratio moves slowly: refresh its logarithm
+            // every 16 samples and keep the smoothing at audio rate.
+            if (targetAge == 0) target = std::clamp(10 * std::log10(input / output), -3.0, 3.0);
+            targetAge = (targetAge + 1) & 15;
             compensation = follow(compensation, target, adaptPole);
-        }
+        } else targetAge = 0;
         // Smooth the independent AGC switch too, while preserving its learned value.
         if (!initialised) { mix = s.enabled ? 1 : 0; initialised = true; }
         mix = follow(mix, s.enabled ? 1 : 0, bypassPole);
         if (mix < 1e-12) mix = 0;
         applied = std::clamp(compensation * mix, -3.0, std::min(3.0, budgetDb));
-        return gain(applied);
+        // Steps below 1e-6 dB (-138 dB relative) do not need a new pow().
+        if (applied == 0) { gainDb = 0; linear = 1; }
+        else if (std::abs(applied - gainDb) > 1e-6) { gainDb = applied; linear = gain(applied); }
+        return linear;
     }
     double appliedDb() const noexcept { return applied; }
     double learnedDb() const noexcept { return compensation; }
@@ -297,7 +315,77 @@ public:
 private:
     double input = 0, output = 0, compensation = 0, applied = 0;
     double energyPole = 0, adaptPole = 0, bypassPole = 0, mix = 0;
+    double target = 0, gainDb = 0, linear = 1;
+    int targetAge = 0;
     bool initialised = false;
+};
+
+// Anti-aliased, reduced-rate copy of bass (2 channels) and kick (2 channels)
+// for the detector banks. They only measure 26-300 Hz, so running dozens of
+// band-pass filters at the full audio rate gains nothing.
+class DetectorFeed {
+public:
+    using Lanes = std::array<double, 4>;
+    void prepare(double sr) noexcept {
+        factor = 1;
+        while (factor < 32 && sr / (factor * 2) >= 7000) factor *= 2;
+        detectorRate = sr / factor;
+        constexpr std::array<double, 2> q{.541196100146197, 1.306562964876377};
+        for (size_t stage = 0; stage < q.size(); ++stage) {
+            const double w = 2 * pi * std::min(1000., sr * .2) / sr, alpha = std::sin(w) / (2 * q[stage]);
+            const double c = std::cos(w), a0 = 1 + alpha;
+            auto& f = stages[stage];
+            f.b0 = (1 - c) / 2 / a0; f.a1 = -2 * c / a0; f.a2 = (1 - alpha) / a0;
+        }
+        clear();
+    }
+    void clear() noexcept { for (auto& f : stages) { f.z1 = {}; f.z2 = {}; } }
+    double rate() const noexcept { return detectorRate; }
+    int step() const noexcept { return factor; }
+    // Returns true when `value` holds a new reduced-rate sample.
+    bool push(const std::array<double, 2>& bass, const std::array<double, 2>& kick, int clock) noexcept {
+        value = {bass[0], bass[1], kick[0], kick[1]};
+        if (factor == 1) return true;
+        for (auto& f : stages)
+            for (size_t i = 0; i < 4; ++i) {
+                const double x = f.b0 * value[i], y = x + f.z1[i];
+                f.z1[i] = 2 * x - f.a1 * y + f.z2[i];
+                f.z2[i] = x - f.a2 * y;
+                value[i] = y;
+            }
+        return clock % factor == 0;
+    }
+    Lanes value{};
+private:
+    struct Stage { double b0 = 0, a1 = 0, a2 = 0; Lanes z1{}, z2{}; };
+    std::array<Stage, 2> stages{};
+    double detectorRate = 48000;
+    int factor = 1;
+};
+
+// One band-pass measured on the four detector lanes at once.
+struct DetectorBand {
+    double b0 = 0, a1 = 0, a2 = 0;
+    DetectorFeed::Lanes z1{}, z2{};
+    void tune(double frequency, double q, double rate) noexcept {
+        const double w = 2 * pi * frequency / rate, alpha = std::sin(w) / (2 * q), a0 = 1 + alpha;
+        b0 = alpha / a0; a1 = -2 * std::cos(w) / a0; a2 = (1 - alpha) / a0;
+        clear();
+    }
+    void clear() noexcept { z1 = {}; z2 = {}; }
+    DetectorFeed::Lanes tick(const DetectorFeed::Lanes& input) noexcept {
+        DetectorFeed::Lanes output;
+        for (size_t i = 0; i < 4; ++i) {
+            const double x = b0 * input[i], y = x + z1[i];
+            z1[i] = z2[i] - a1 * y;
+            z2[i] = -x - a2 * y;
+            output[i] = y;
+        }
+        // Keep silence free of denormals on threads without flush-to-zero.
+        for (auto* state : {&z1, &z2})
+            for (auto& v : *state) v = std::abs(v) < 1e-25 ? 0. : v;
+        return output;
+    }
 };
 
 // All storage is allocated in prepare(), never in tick()/process().
@@ -480,7 +568,7 @@ public:
         duckBassBands={};duckKickBands={};
         duckShelf = {}; deepDuckShelf = {}; duckShelfHz = 0;
         duckBandEnvelope.fill(0);duckBandReduction.fill(0);
-        subMono = {}; subMonoMix.reset(0); subMonoCutoff = 0;
+        subMono = {}; tapSubMono = {}; subMonoMix.reset(0); subMonoCutoff = 0;
         monitorMix.reset(0);
         dryMonitorGain.reset(1);
         monitorGain.reset(1);
@@ -496,6 +584,7 @@ public:
         setUnmaskFundamental(0);
         resetUnmaskUpperCut();
         adaptiveUnmask = false;
+        unmaskModeKnown = false;
         unmaskFiltersIdle = unmaskDetectorsIdle = false;
         adaptiveBells = {};
         unmaskKickWeight = 0;
@@ -511,6 +600,12 @@ public:
         allpassX.fill(0); allpassY.fill(0);
         angleX={};angleY={};angleMix=0;angleCoefficient=0;angleLag=0;angleTransition.reset(1);
         for (auto& d : delays) d.prepare(sampleRate);
+        detectorFeed.prepare(sampleRate);
+        detectorA = pole(15, detectorFeed.rate());
+        for (size_t b = 0; b < frequencies.size(); ++b) manualDetectors[b].tune(frequencies[b], 2, detectorFeed.rate());
+        manualActivity = 0;
+        unmaskModeFade.reset(1);
+        duckLowBand = false;
         learner.prepare(sampleRate);tube.prepare(sampleRate);tubeAgc.prepare(sampleRate,5000);
         for (size_t b = 0; b < frequencies.size(); ++b) {
             for (int c = 0; c < 2; ++c) {
@@ -570,11 +665,13 @@ public:
         duckBassBands={};duckKickBands={};
         duckShelf = {}; deepDuckShelf = {}; duckShelfHz = 0;
         duckBandEnvelope.fill(0);duckBandReduction.fill(0);
-        subMono.clear();
+        subMono.clear(); tapSubMono.clear();
         bassE.fill(0); kickE.fill(0); focusBassE.fill(0);
         setUnmaskFundamental(0);
         resetUnmaskUpperCut();
+        resetManualDetectors();
         adaptiveUnmask = false;
+        unmaskModeKnown = false;
         unmaskFiltersIdle = unmaskDetectorsIdle = false;
         adaptiveBells = {};
         unmaskKickWeight = 0;
@@ -604,10 +701,10 @@ public:
 
     void process(float* const* bass, int channels, const float* const* kick, int kickChannels,
                  int samples, const Settings& s, double bpm = 0, PhaseTap* phaseTap = nullptr,
-                 UnmaskResponse* unmaskPeak = nullptr) noexcept {
+                 UnmaskResponse* unmaskPeak = nullptr, float* const* withoutUnmask = nullptr) noexcept {
         if (channels < 1 || channels > 2) return;
         if (lookaheadSamples == 0) {
-            processCore(bass, channels, kick, kick, kickChannels, samples, s, bpm, phaseTap, unmaskPeak);
+            processCore(bass, channels, kick, kick, kickChannels, samples, s, bpm, phaseTap, unmaskPeak, withoutUnmask);
             return;
         }
         const int attack = peakDuckAttackFor(s);
@@ -626,8 +723,11 @@ public:
                 chunkDetector[c] = lookaheadDetector[size_t(c)].data();
             }
             const bool keyed = kick && kickChannels > 0;
+            float* chunkTap[2]{};
+            if (withoutUnmask) for (int c = 0; c < channels; ++c) chunkTap[c] = withoutUnmask[c] + offset;
             processCore(chunkBass, channels, keyed ? chunkKick : nullptr, keyed ? chunkDetector : nullptr,
-                        kickChannels, count, s, bpm, phaseTap ? phaseTap + offset : nullptr, unmaskPeak);
+                        kickChannels, count, s, bpm, phaseTap ? phaseTap + offset : nullptr, unmaskPeak,
+                        withoutUnmask ? chunkTap : nullptr);
             peakMeter = std::max(peakMeter, meters.duckPeakReductionDb);
         }
         meters.duckPeakReductionDb = peakMeter;
@@ -675,7 +775,7 @@ private:
 public:
     void processCore(float* const* bass, int channels, const float* const* kick, const float* const* kickDetector,
                      int kickChannels, int samples, const Settings& s, double bpm = 0, PhaseTap* phaseTap = nullptr,
-                     UnmaskResponse* unmaskPeak = nullptr) noexcept {
+                     UnmaskResponse* unmaskPeak = nullptr, float* const* withoutUnmask = nullptr) noexcept {
         if (channels < 1 || channels > 2) return;
         tube.configure(s.tube);
         const int rampSamples=std::max(1,static_cast<int>(sampleRate*.02));
@@ -683,14 +783,15 @@ public:
         globalRamp.set(s.active?1:0,rampSamples);
         const auto passDry = [&](int first) {
             if(!globalPaused){clearHistory();globalPaused=true;}
-            // Leave every input bit untouched, including IEEE signed zeros/subnormals.
+            // Leave every finite input bit untouched, including IEEE signed zeros/subnormals.
             meters.matchGainDb=meters.kickPeak=0;
             meters.glueReductionDb=meters.unmaskReductionDb=meters.tubeAgcDb=0;meters.agcDb.fill(0);meters.cutsDb.fill(0);
             meters.tubeAddedDb=-120;
             meters.bassDb.fill(-120);meters.kickDb.fill(-120);
+            if (withoutUnmask) for (int c=0;c<channels;++c) std::copy(bass[c]+first,bass[c]+samples,withoutUnmask[c]+first);
             for(int n=first;n<samples;++n){
                 std::array<double,2> dry{};
-                for(int c=0;c<channels;++c)dry[c]=std::isfinite(bass[c][n])?bass[c][n]:0;
+                for(int c=0;c<channels;++c){if(!std::isfinite(bass[c][n]))bass[c][n]=0;dry[c]=bass[c][n];}
                 inputPowerMeter=follow(inputPowerMeter,power(dry,channels),energyA);
                 outputHeld*=peakA;for(int c=0;c<channels;++c)outputHeld=std::max(outputHeld,std::abs(dry[c]));
             }
@@ -705,17 +806,26 @@ public:
         const double sideTarget = s.unmaskStereoMode == UnmaskStereoMode::mid ? 0 : 1;
         const double focusLow = std::clamp(std::min(s.unmaskFocusMinHz, s.unmaskFocusMaxHz), 30.0, 250.0);
         const double focusHigh = std::clamp(std::max(s.unmaskFocusMinHz, s.unmaskFocusMaxHz), 30.0, 250.0);
-        const bool adaptive = s.unmaskTrack && s.unmaskBandLimit > 0;
-        const double learnedRoot = !adaptive && s.unmaskDirect && s.unmaskTrack ? unmaskReferenceInRange(s) : 0;
-        if (learnedRoot != unmaskRootHz || adaptive != adaptiveUnmask) {
-            adaptiveUnmask = adaptive;
+        const bool requestedAdaptive = s.unmaskTrack && s.unmaskBandLimit > 0;
+        const double learnedRoot = !requestedAdaptive && s.unmaskDirect && s.unmaskTrack ? unmaskReferenceInRange(s) : 0;
+        const auto switchUnmaskMode = [&] {
+            adaptiveUnmask = requestedAdaptive;
             adaptiveBells = {};
+            resetManualDetectors();
             setUnmaskFundamental(learnedRoot);
-        }
+        };
+        if (!unmaskModeKnown || !s.unmask) {
+            if (learnedRoot != unmaskRootHz || requestedAdaptive != adaptiveUnmask) switchUnmaskMode();
+            unmaskModeKnown = true;
+            unmaskModeFade.reset(1);
+        } else if (requestedAdaptive == adaptiveUnmask && learnedRoot != unmaskRootHz) switchUnmaskMode();
+        // AUTO FOCUS and manual focus use different filters. Fade the running
+        // set out before replacing it: dropping an active cut is a click.
+        unmaskModeFade.set(requestedAdaptive == adaptiveUnmask ? 1 : 0, std::max(1, rampSamples / 2));
         const double width = std::clamp(s.unmaskWidth, 0.0, 1.0);
         const double filterQTarget = 3.5 - 2.6 * width;
         // Give adaptive bells a useful width range while preserving Q at the 55% default.
-        const double directQTarget = adaptive ? 12.125 - 10 * width
+        const double directQTarget = requestedAdaptive ? 12.125 - 10 * width
                                    : s.unmaskTrack ? 8 - 2.5 * width : filterQTarget;
         if (!smoothed) {
             midMix.reset(midTarget);
@@ -733,7 +843,7 @@ public:
         }
         meters.unmaskAttackMs=std::clamp(s.unmaskAttackMs,0.0,50.0);
         meters.unmaskReleaseMs=s.unmaskSync?noteMilliseconds(s.unmaskReleaseNote,bpm):std::clamp(s.unmaskReleaseMs,30.0,500.0);
-        const double bandReplacementA = adaptive ? pole(8., sampleRate) : 0.;
+        const double bandReplacementA = pole(8., sampleRate);
         cutAttackA = pole(meters.unmaskAttackMs, sampleRate);
         cutReleaseA = pole(meters.unmaskReleaseMs, sampleRate);
         const double trimTarget = gain(std::clamp(s.outputDb, -24.0, 12.0));
@@ -807,7 +917,7 @@ public:
         subMonoMix.set(channels == 2 && s.subMono ? 1 : 0, rampSamples);
         const bool runSubMono = channels == 2 && (s.subMono || !subMonoMix.finished());
         const double subMonoTarget = std::clamp(s.subMonoHz, 40., 250.);
-        if (!runSubMono) { subMono.clear(); subMonoCutoff = 0; }
+        if (!runSubMono) { subMono.clear(); tapSubMono.clear(); subMonoCutoff = 0; }
         else if (subMonoCutoff == 0) subMonoCutoff = subMonoTarget;
         const bool monitor = match || !monitorMix.finished() || monitorMix.value() != 0 || !monitorGain.finished() || monitorGain.value() != 1 || !dryMonitorGain.finished();
         const bool duckHasKey = kick && kickChannels > 0;
@@ -819,14 +929,19 @@ public:
         if (!duckModeInitialised) {
             duckBandMix.reset(duckBandTarget);
             duckPeakMix.reset(peakDuckTarget);
+            duckLowBand = s.duckLowHz > 0;
             duckModeInitialised = true;
         }
-        duckBandMix.set(duckBandTarget,rampSamples);
+        // Zero Hz selects the older three-band path. Its filters are not
+        // interchangeable with the shelves, so go through full-band first.
+        if (duckBandMix.value() == 0 && duckBandMix.finished()) duckLowBand = s.duckLowHz > 0;
+        duckBandMix.set(duckLowBand == (s.duckLowHz > 0) ? duckBandTarget : 0,rampSamples);
         duckPeakMix.set(peakDuckTarget,rampSamples);
         const bool runPeakDuck = peakDuckTarget > 0 || !duckPeakMix.finished();
-        const double peakDuckThreshold = runPeakDuck
-            ? gain(std::clamp(s.duckPeakCeilingDb,minimumPeakDuckThresholdDb,0.)) : 1.;
-        const double peakDuckReopen = gain(-peakDuckMuteHysteresisDb);
+        const double peakDuckTailEnd = runPeakDuck
+            ? gain(std::clamp(s.duckPeakCeilingDb,minimumPeakDuckThresholdDb,maximumPeakDuckThresholdDb)) : 1.;
+        const double peakReferenceRelease = runPeakDuck ? pole(700.,sampleRate) : 0.;
+        const int peakReferenceSamples = int(std::round(1.5*sampleRate));
         const double peakDuckRelease = runPeakDuck
             ? pole(.5*std::clamp(s.duckPeakReleaseMs,peakDuckMinimumReleaseMs,350.),sampleRate) : 0.;
         const double peakDetectorRelease = runPeakDuck ? pole(peakDuckMinimumReleaseMs,sampleRate) : 0.;
@@ -839,11 +954,12 @@ public:
         duckPeakHoldRemaining=std::min(duckPeakHoldRemaining,peakHoldSamples);
         const bool envelopeActive = duckEnabled && (!s.duckPeak || duckPeakMix.value() < 1.);
         const double duckDepth = envelopeActive ? std::clamp(s.duckAmountDb,0.,maxDuckDepthDb) : 0.;
-        const bool lowBand = s.duckLowHz > 0;
+        const bool requestedLowBand = s.duckLowHz > 0;
         const bool runDuck = duckDepth > 0 || duckReduction > 0
             || std::any_of(duckBandReduction.begin(),duckBandReduction.end(),[](double v){return v>0;});
-        const bool runDuckShelf = runDuck && lowBand && (s.duckMultiband || duckBandMix.value() > 0);
-        const double duckShelfTarget = std::clamp(s.duckLowHz, 60., 250.);
+        if (!runDuck) duckLowBand = requestedLowBand;
+        const bool runDuckShelf = runDuck && (duckLowBand || requestedLowBand) && (s.duckMultiband || duckBandMix.value() > 0);
+        const double duckShelfTarget = requestedLowBand || duckShelfHz == 0 ? std::clamp(s.duckLowHz, 60., 250.) : duckShelfHz;
         const auto tuneDuckShelves = [&] {
             for (auto& filter : duckShelf) filter.lowShelf(duckShelfHz, legacyShelfGain, sampleRate);
             for (auto& filter : deepDuckShelf) filter.lowShelf(duckShelfHz, deepShelfGain, sampleRate);
@@ -870,7 +986,10 @@ public:
         double displayedPeakDuckGain=1, minimumPeakDuckGain=1;
         double glueGain = 1;
         for (int n = 0; n < samples; ++n) {
-            const float dryLeft=bass[0][n],dryRight=channels==2?bass[1][n]:0;
+            // The Power ramp blends this dry signal in: an invalid host sample
+            // must not reach the output through it.
+            const float dryLeft=std::isfinite(bass[0][n])?bass[0][n]:0.f;
+            const float dryRight=channels==2&&std::isfinite(bass[1][n])?bass[1][n]:0.f;
             const double activeMix=globalRamp.next();
             if (activeMix==0) {
                 // Finish the bypass at its exact sample, even inside a big
@@ -878,6 +997,15 @@ public:
                 passDry(n);
                 return;
             }
+            if (adaptiveUnmask != requestedAdaptive && unmaskModeFade.finished() && unmaskModeFade.value() == 0) {
+                switchUnmaskMode();
+                directCutDb = 0;
+                directFilters = {};
+                smoothedDirectQ = directQTarget;
+                unmaskModeFade.set(1, std::max(1, rampSamples / 2));
+            }
+            const bool adaptive = adaptiveUnmask;
+            const double modeFade = unmaskModeFade.next();
             const double mid = midMix.next();
             const double side = channels == 2 ? sideMix.next() : 0;
             const bool linked = mid == 1 && (channels == 1 || side == 1);
@@ -1014,10 +1142,13 @@ public:
                 directWeightDenominator = std::max(1e-12, *std::max_element(focusWeights.begin(),focusWeights.end()));
             }
             glueMix = follow(glueMix, s.glue ? 1 : 0, smoothA);
+            if (!s.glue && glueMix < 1e-9) glueMix = 0;
             phaseMix = follow(phaseMix, s.phase ? 1 : 0, smoothA);
             const double knee = 6, slope = 1 - 1 / ratio;
             double targetReduction = 0;
-            if (s.glueLocked || glueReferenceReady) {
+            if (glueMix == 0) {
+                glueReduction = 0;
+            } else if (s.glueLocked || glueReferenceReady) {
                 const double over = db(std::sqrt(envelope)) - thresholdDb;
                 const double desired = over <= -knee/2 ? 0 : (over >= knee/2 ? slope * over
                                         : slope * (over+knee/2)*(over+knee/2)/(2*knee));
@@ -1030,12 +1161,12 @@ public:
                 if (mix < 1e-6 || !available) cfg.enabled = false;
                 const double g = agc[static_cast<size_t>(module)].tick(in, out, cfg, budget);
                 const double applied = 1 + mix * (g - 1);
-                const double appliedDb = applied == 1 ? 0 : db(applied);
+                const double appliedDb = applied == 1 ? 0 : mix == 1 ? agc[static_cast<size_t>(module)].appliedDb() : db(applied);
                 budget -= std::max(0.0, appliedDb);
                 meters.agcDb[static_cast<size_t>(module)] = appliedDb;
                 return applied;
             };
-            glueGain = 1 + glueMix * (gain(-glueReduction) - 1);
+            glueGain = glueMix == 0 || glueReduction == 0 ? 1. : 1 + glueMix * (gain(-glueReduction) - 1);
             for (auto& v : x) v *= glueGain;
             const double glueAgc = compensate(0, inputPower, power(x, channels), glueMix);
             for (auto& v : x) v *= glueAgc;
@@ -1126,6 +1257,14 @@ public:
                 const double target = duckDepth * weight * weight * (3 - 2 * weight);
                 duckReduction = follow(duckReduction,target,target>duckReduction?duckAttack:duckRelease);
                 if (duckReduction < 1e-7) duckReduction = 0;
+                if (duckBandMix.finished() && duckBandMix.value() == 0 && duckLowBand != requestedLowBand) {
+                    duckLowBand = requestedLowBand;
+                    duckBassBands={};duckKickBands={};
+                    duckShelf[0].z1=duckShelf[0].z2=duckShelf[1].z1=duckShelf[1].z2=0;
+                    deepDuckShelf[0].z1=deepDuckShelf[0].z2=deepDuckShelf[1].z1=deepDuckShelf[1].z2=0;
+                    duckBandMix.set(duckBandTarget,rampSamples);
+                }
+                const bool lowBand=duckLowBand;
                 const double bandMix=duckBandMix.next();
                 const double duckGain=gain(-duckReduction);
                 displayedDuckReduction=(lowBand?1:1-bandMix)*duckReduction;
@@ -1185,11 +1324,33 @@ public:
                     } else {
                         duckPeakDetector = follow(duckPeakDetector, crest, peakDetectorRelease);
                     }
-                    // Gate with hysteresis: closed (bass muted) while the kick
-                    // is above Threshold, open again 3 dB below it.
-                    if (duckPeakDetector>=peakDuckThreshold) duckPeakGateClosed=true;
-                    else if (duckPeakDetector<peakDuckThreshold*peakDuckReopen) duckPeakGateClosed=false;
-                    const double requestedGain=duckPeakGateClosed ? 0. : 1.;
+                    // Loudest recent hit: it separates a kick from the noise
+                    // floor of its own recording.
+                    if (crest >= duckPeakReference) {
+                        duckPeakReference = crest;
+                        duckPeakReferenceRemaining = peakReferenceSamples;
+                    } else if (duckPeakReferenceRemaining > 0) --duckPeakReferenceRemaining;
+                    else duckPeakReference *= peakReferenceRelease;
+                    // Every hit is measured from its own peak, also when it
+                    // lands on the tail of the previous one.
+                    duckPeakValley=std::min(duckPeakValley,duckPeakDetector);
+                    if (duckPeakDetector>=std::max({peakDuckSilence,duckPeakReference*peakDuckOnsetRange,
+                                                    duckPeakValley*peakDuckOnsetRise})) {
+                        duckPeakReturn=0;
+                        duckPeakHit=duckPeakValley=duckPeakDetector;
+                    } else if (duckPeakDetector>duckPeakHit) {
+                        duckPeakHit=duckPeakValley=duckPeakDetector;
+                    }
+                    // The tail opens the bass, and only a new hit closes it.
+                    if (duckPeakReturn<1.) {
+                        const double tailEnd=duckPeakHit*peakDuckTailEnd;
+                        if (duckPeakDetector<peakDuckSilence) duckPeakReturn=1.;
+                        else if (duckPeakDetector<tailEnd) {
+                            const double depth=std::min(db(tailEnd/duckPeakDetector)/peakDuckReturnDb,1.);
+                            duckPeakReturn=std::max(duckPeakReturn,depth*depth*(3.-2.*depth));
+                        }
+                    }
+                    const double requestedGain=duckPeakReturn;
                     // Hold, then release, the mute.
                     if (requestedGain<=duckPeakHeldGain) {
                         duckPeakHeldGain=duckPeakReleaseStage=requestedGain;
@@ -1232,7 +1393,7 @@ public:
             };
             double requestedCut = 0, appliedCut = 0;
             if (adaptive) {
-                if (s.unmask) measureUnmaskBands(beforeUnmask, k, channels, selectedPower);
+                if (s.unmask) measureUnmaskBands(beforeUnmask, k, selectedPower);
                 if (controlCounter == 0) {
                     const double level = std::sqrt(kickFast) / std::max(unmaskKickPeak, 1e-12);
                     const double body = std::clamp((level - .0631) / (.32 - .0631), 0., 1.);
@@ -1250,7 +1411,7 @@ public:
                     appliedCut = std::max(appliedCut, bell.cut);
                     for (int c = 0; c < channels; ++c) x[c] = bell.filters[c].tick(x[c]);
                 }
-                for (int c = 0; c < channels; ++c) x[c] = beforeUnmask[c] + unmaskMix * (x[c] - beforeUnmask[c]);
+                for (int c = 0; c < channels; ++c) x[c] = beforeUnmask[c] + unmaskMix * modeFade * (x[c] - beforeUnmask[c]);
             } else if (unmaskFocusIdle) {
                 x = beforeUnmask;
             } else {
@@ -1271,7 +1432,7 @@ public:
                     if (controlCounter == 0)
                         rootActivity = unmaskFundamentalActivity(rootBassPower, rootKickPower, unmaskBassReference,
                                                                   unmaskKickReference, earlyRootKickPower * .5, keySpan);
-                    if (!unmaskIdle) measureUnmaskBands(beforeUnmask, k, channels, selectedPower);
+                    if (!unmaskIdle) measureUnmaskBands(beforeUnmask, k, selectedPower);
                 }
                 // Auto Focus and gain detection share the input of Unmask. The
                 // tracker cannot chase bass energy that Duck has already removed.
@@ -1286,7 +1447,33 @@ public:
                 double maxCut = 0, directActivity = 0, legacyTarget = 0, bassPeakE = 0;
                 size_t directBand = 0;
                 auto legacy=x;
-                for (size_t b = 0; b < frequencies.size(); ++b) {
+                const auto bandProminence = [&](size_t b) {
+                    // The bass must be present in this band, not just the skirt
+                    // of a note elsewhere: 0 at 24 dB, full 12 dB below its peak band.
+                    const double ratio = std::max(bassE[b], 1e-20) / std::max(unmaskBassPeakE, 1e-20);
+                    const double level = ratio >= .063095734448 ? 1. : ratio <= .003981071706 ? 0.
+                                       : std::clamp((10 * std::log10(ratio) + 24) / 12, 0., 1.);
+                    return level * level * (3 - 2 * level);
+                };
+                // Manual focus with the direct bell needs only the band levels.
+                const bool manualFast = s.unmaskDirect && directMix == 1 && !s.unmaskTrack && !unmaskIdle;
+                if (manualFast) {
+                    if (detectorFeed.push(beforeUnmask, k, controlCounter)) {
+                        double strongest = 0;
+                        for (size_t b = 0; b < frequencies.size(); ++b) {
+                            const auto v = manualDetectors[b].tick(detectorFeed.value);
+                            bassE[b] = follow(bassE[b], selectedPower({v[0], v[1]}), detectorA);
+                            kickE[b] = follow(kickE[b], .5 * (v[2] * v[2] + v[3] * v[3]), detectorA);
+                            bassPeakE = std::max(bassPeakE, bassE[b]);
+                            strongest = std::max(strongest, unmaskOverlapActivity(bassE[b], kickE[b], keySpan)
+                                                            * bandProminence(b) * focusWeights[b]);
+                        }
+                        unmaskBassPeakE = bassPeakE;
+                        manualActivity = strongest;
+                    }
+                    bassPeakE = unmaskBassPeakE;
+                    directActivity = manualActivity;
+                } else for (size_t b = 0; b < frequencies.size(); ++b) {
                     double be = 0, ke = 0;
                     // Auto Focus reads only the kick bands and focusBassE.
                     if (!unmaskIdle) {
@@ -1311,14 +1498,10 @@ public:
                     if (!unmaskIdle)
                         cutDb[b] = follow(cutDb[b], target, target < cutDb[b] ? cutAttackA : cutReleaseA);
                     maxCut = std::max(maxCut, -cutDb[b]);
-                    // The bass must be present in this band, not just the skirt
-                    // of a note elsewhere: 0 at 24 dB, full 12 dB below its peak band.
-                    const double bassProminence = std::clamp(
-                        (10 * std::log10(std::max(bassE[b], 1e-20) / std::max(unmaskBassPeakE, 1e-20)) + 24) / 12, 0., 1.);
                     bassPeakE = std::max(bassPeakE, bassE[b]);
                     const double directEvidence = (keySpan < 30 && kickE[b] < bassE[b]
                         ? unmaskOverlapActivity(bassE[b], kickE[b], keySpan) : activity)
-                        * bassProminence * bassProminence * (3 - 2 * bassProminence);
+                        * bandProminence(b);
                     const double weightedActivity = directEvidence * focusWeights[b];
                     if (weightedActivity > directActivity) {
                         directActivity = weightedActivity;
@@ -1374,7 +1557,7 @@ public:
                         const double focused = directFilters[c].tick(beforeUnmask[c]);
                         const double direct = upperBellActive ? upperFilters[c].tick(focused) : focused;
                         const double processed=directMix==0?legacy[c]:directMix==1?direct:legacy[c]+directMix*(direct-legacy[c]);
-                        x[c]=beforeUnmask[c]+unmaskMix*(processed-beforeUnmask[c]);
+                        x[c]=beforeUnmask[c]+unmaskMix*modeFade*(processed-beforeUnmask[c]);
                     }
                     appliedCut = s.unmaskDirect ? std::max(-directCutDb, upperCutDb) : maxCut;
                     requestedCut = s.unmaskDirect ? std::max(-directTarget, effectiveUpperTarget) : legacyTarget;
@@ -1398,14 +1581,28 @@ public:
             } else {
                 applySelectedChange(x, x[0] * (unmaskAgc - 1), x[1] * (unmaskAgc - 1));
             }
+            std::array<double, 2> uncut{};
+            if (withoutUnmask) {
+                // The same output with every UNMASK cut at 0 dB, for the monitor.
+                uncut = beforeUnmask;
+                if (linked) for (auto& v : uncut) v *= unmaskAgc;
+                else applySelectedChange(uncut, uncut[0] * (unmaskAgc - 1), uncut[1] * (unmaskAgc - 1));
+            }
             if (runSubMono) {
                 if (controlCounter % 32 == 0 || (n == 0 && subMonoCutoff == subMonoTarget)) {
                     subMonoCutoff = follow(subMonoCutoff, subMonoTarget, filterParameterA);
                     subMono.setCutoff(subMonoCutoff, sampleRate);
                 }
-                const double lowSide = subMonoMix.next() * subMono.lowSide((x[0] - x[1]) * .5);
+                const double amount = subMonoMix.next();
+                const double lowSide = amount * subMono.lowSide((x[0] - x[1]) * .5);
                 x[0] -= lowSide;
                 x[1] += lowSide;
+                if (withoutUnmask) {
+                    tapSubMono.copyCutoff(subMono);
+                    const double uncutSide = amount * tapSubMono.lowSide((uncut[0] - uncut[1]) * .5);
+                    uncut[0] -= uncutSide;
+                    uncut[1] += uncutSide;
+                }
             }
             outputGain = follow(outputGain, trimTarget, smoothA);
             deltaMix = follow(deltaMix, s.delta && s.unmask && !(s.tube.enabled&&s.tube.audition) ? 1 : 0, smoothA);
@@ -1430,6 +1627,9 @@ public:
                 }
                 bass[c][n] = static_cast<float>(activeMix==1 ? out : static_cast<double>(dry)+activeMix*(out-dry));
                 outputHeld = std::max(std::abs(static_cast<double>(bass[c][n])), outputHeld);
+                if (withoutUnmask)
+                    withoutUnmask[c][n] = static_cast<float>(uncut[c] * outputGain
+                        * (normalMonitoring ? finalBalance : 1.) * (monitor ? listenGain : 1.));
             }
             if (match) {
                 wetPower = follow(wetPower, wet / channels, energyA);
@@ -1443,7 +1643,7 @@ public:
             outputPowerMeter = follow(outputPowerMeter,
                 static_cast<double>(bass[0][n])*bass[0][n]/channels
                 + (channels == 2 ? static_cast<double>(bass[1][n])*bass[1][n]/channels : 0), energyA);
-            meters.unmaskReductionDb = appliedCut * unmaskMix;
+            meters.unmaskReductionDb = appliedCut * unmaskMix * modeFade;
             // Capture the applied coefficients when they are updated. The
             // cut may already be releasing by the end of the host block.
             if (unmaskPeak && controlCounter == 0 && meters.unmaskReductionDb >= unmaskPeak->activity)
@@ -1474,8 +1674,8 @@ public:
         response.mode = settings.unmaskStereoMode;
         const double projection = response.mode == UnmaskStereoMode::side
             ? (channels == 2 ? sideMix.value() : 0.) : midMix.value();
-        response.wet = unmaskMix * globalRamp.value() * projection;
-        if (settings.unmaskTrack && settings.unmaskBandLimit > 0) {
+        response.wet = unmaskMix * unmaskModeFade.value() * globalRamp.value() * projection;
+        if (adaptiveUnmask) {
             if (response.wet > 1e-5) {
                 size_t count = 0;
                 for (const auto& band : adaptiveBells) {
@@ -1521,22 +1721,20 @@ private:
                 auto& detector = upperDetectors[upperBandCount++];
                 detector = {};
                 detector.frequency = frequency;
-                for (auto* bank : {&detector.bass, &detector.kick})
-                    for (auto& filter : *bank) filter.bandpass(frequency, 9., sampleRate);
+                detector.band.tune(frequency, 9., detectorFeed.rate());
             }
         }
     }
 
     template<class SelectedPower>
     void measureUnmaskBands(const std::array<double, 2>& bass, const std::array<double, 2>& kick,
-                            int channels, SelectedPower selectedPower) noexcept {
+                            SelectedPower selectedPower) noexcept {
+        if (!detectorFeed.push(bass, kick, controlCounter)) return;
         for (size_t band = 0; band < upperBandCount; ++band) {
             auto& detector = upperDetectors[band];
-            std::array<double, 2> filteredBass{}, filteredKick{};
-            for (int c = 0; c < channels; ++c) filteredBass[c] = detector.bass[c].tick(bass[c]);
-            for (int c = 0; c < 2; ++c) filteredKick[c] = detector.kick[c].tick(kick[c]);
-            detector.bassPower = follow(detector.bassPower, selectedPower(filteredBass), bandA);
-            detector.kickPower = follow(detector.kickPower, power(filteredKick, 2), bandA);
+            const auto v = detector.band.tick(detectorFeed.value);
+            detector.bassPower = follow(detector.bassPower, selectedPower({v[0], v[1]}), detectorA);
+            detector.kickPower = follow(detector.kickPower, .5 * (v[2] * v[2] + v[3] * v[3]), detectorA);
         }
     }
 
@@ -1552,7 +1750,7 @@ private:
             for (auto& bell : adaptiveBells) bell.target = depth > 0 ? std::min(bell.potential, depth) * weight : 0.;
         };
         if (depth <= 0 || weight <= 0) { updateTargets(); return; }
-        struct Candidate { double hz = 0, cut = 0, score = 0; };
+        struct Candidate { double hz = 0, cut = 0, score = 0, energy = 0; };
         const auto nearby = [](double a, double b) { return std::abs(a - b) <= b * .08; };
         std::array<Candidate, 40> candidates{};
         const auto shared = [&](size_t i) {
@@ -1583,7 +1781,7 @@ private:
             if (cut < .05) continue;
             const bool alreadyActive = std::any_of(adaptiveBells.begin(), adaptiveBells.end(),
                 [&](const AdaptiveBell& bell) { return bell.potential >= .05 && nearby(bell.hz, hz); });
-            candidates[i] = {hz, cut, energy * (alreadyActive ? 1.30 : 1.)};
+            candidates[i] = {hz, cut, energy * (alreadyActive ? 1.30 : 1.), energy};
         }
         std::array<Candidate, maxUnmaskBands> selected{};
         for (int i = 0; i < std::clamp(limit, 1, maxUnmaskBands); ++i) {
@@ -1602,12 +1800,17 @@ private:
                 bell.hz = follow(bell.hz, candidate.hz, filterParameterA);
                 bell.potential = candidate.cut;
                 bell.age = 0;
+                bell.missed = 0;
+                bell.strength = std::max(bell.strength * .9995, candidate.energy);
                 candidate = {};
                 matched = true;
                 break;
             }
             // A note that left this band during a kick body fades out quickly.
-            if (!matched && weight > .5) bell.potential *= .99;
+            if (!matched && weight > .5) {
+                bell.potential *= .99;
+                bell.missed += 32;
+            }
             if (bell.potential < .05) bell.potential = 0;
         }
         for (const auto& candidate : selected) {
@@ -1619,6 +1822,19 @@ private:
                 std::count_if(adaptiveBells.begin(), adaptiveBells.end(), [](const AdaptiveBell& bell) {
                     return bell.cut > 0 || bell.potential > 0 || bell.filters[0].b0 != 1.;
                 }) >= limit) {
+                // A clearly stronger conflict (+6 dB) is waiting: the weakest
+                // band that lost its place gives up its slot. Otherwise two
+                // weak partials, renewed on every tail, lock it out for good.
+                AdaptiveBell* weakest = nullptr;
+                double weakestEnergy = candidate.energy * .25;
+                for (auto& bell : adaptiveBells) {
+                    if (bell.potential == 0 || bell.missed <= .010 * sampleRate) continue;
+                    if (std::abs(bell.hz - candidate.hz) <= candidate.hz * .25) continue;
+                    // Compare with the band at its strongest, not with what the
+                    // pitch sweep of the current hit leaves of it.
+                    if (bell.strength < weakestEnergy) { weakestEnergy = bell.strength; weakest = &bell; }
+                }
+                if (weakest) weakest->potential = 0;
                 for (auto& bell : adaptiveBells)
                     if (bell.potential == 0 && bell.cut > 0) bell.replacing = true;
                 break;
@@ -1626,6 +1842,8 @@ private:
             free->hz = candidate.hz;
             free->potential = candidate.cut;
             free->age = 0;
+            free->missed = 0;
+            free->strength = candidate.energy;
         }
         updateTargets();
     }
@@ -1650,12 +1868,18 @@ private:
         upperCutDb = upperTargetDb = upperFocusLimitDb = 0;
         upperRetuning = false;
         for (auto& detector : upperDetectors) {
-            for (auto* bank : {&detector.bass, &detector.kick})
-                for (auto& filter : *bank) filter.z1 = filter.z2 = 0;
+            detector.band.clear();
             detector.bassPower = detector.kickPower = 0;
         }
+        resetManualDetectors();
         for (auto& band : detectorsBass) for (auto& filter : band) filter.z1 = filter.z2 = 0;
         bassE.fill(0);
+    }
+
+    void resetManualDetectors() noexcept {
+        for (auto& band : manualDetectors) band.clear();
+        manualActivity = 0;
+        detectorFeed.clear();
     }
 
     // Clears the detectors that serve only Auto Focus, once tracking stops.
@@ -1832,7 +2056,7 @@ private:
     std::array<std::array<Biquad, 2>, bandCount> detectorsBass{}, detectorsKick{}, focusBassFilters{}, filters{};
     std::array<UnmaskFundamentalBand, 2> fundamentalBass{}, fundamentalKick{};
     struct UpperDetector {
-        std::array<Biquad, 2> bass{}, kick{};
+        DetectorBand band;
         double frequency = 0, bassPower = 0, kickPower = 0;
     };
     static constexpr double upperBandStep = .06931471805599453; // One tenth of an octave.
@@ -1843,11 +2067,16 @@ private:
         // Cut learned during kick bodies. The kick envelope times the cut,
         // so later hits are cut on the attack, not after the slow detectors.
         double potential = 0;
-        int age = 0;
+        double strength = 0; // strongest shared power seen while selected
+        int age = 0, missed = 0;
         bool replacing = false;
     };
     std::array<AdaptiveBell, maxUnmaskBands> adaptiveBells{};
-    bool adaptiveUnmask = false;
+    bool adaptiveUnmask = false, unmaskModeKnown = false;
+    Ramp unmaskModeFade;
+    DetectorFeed detectorFeed;
+    std::array<DetectorBand, bandCount> manualDetectors{};
+    double detectorA = 0, manualActivity = 0;
     bool unmaskFiltersIdle = false, unmaskDetectorsIdle = false;
     size_t upperBandCount = 0;
     std::array<Biquad, 2> upperFilters{};
@@ -1899,8 +2128,9 @@ private:
     void resetPeakDuckEnvelope() noexcept {
         duckPeakSmoothedGain=duckPeakHeldGain=duckPeakReleaseStage=1.;
         duckPeakHoldRemaining=duckPeakBridgeRemaining=0;
-        duckPeakDetector=0;
-        duckPeakGateClosed=false;
+        duckPeakDetector=duckPeakHit=duckPeakValley=duckPeakReference=0;
+        duckPeakReferenceRemaining=0;
+        duckPeakReturn=1.;
         if (peakDuckAttackSamples >= 0) resizePeakDuckAttack(peakDuckAttackSamples);
     }
     // Attack over the lookahead: a sliding minimum over attack+1 samples,
@@ -1960,7 +2190,9 @@ private:
     }
     double duckPeakSmoothedGain = 1., duckPeakHeldGain = 1., duckPeakReleaseStage = 1.;
     double duckPeakDetector = 0;
-    bool duckPeakGateClosed = false;
+    double duckPeakReturn = 1.;
+    double duckPeakHit = 0, duckPeakValley = 0, duckPeakReference = 0;
+    int duckPeakReferenceRemaining = 0;
     int duckPeakHoldRemaining = 0, duckPeakBridgeRemaining = 0;
     std::vector<double> peakDuckMinValue;
     std::array<MovingAverage,2> peakDuckAverage;
@@ -1970,8 +2202,8 @@ private:
     int lookaheadSamples = 0, lookaheadHead = 0;
     std::array<std::vector<float>,2> lookaheadBass, lookaheadKick;
     std::array<std::array<float,lookaheadChunk>,2> lookaheadDryOut{}, lookaheadKickOut{}, lookaheadDetector{};
-    bool duckModeInitialised = false;
-    SubMono subMono;
+    bool duckModeInitialised = false, duckLowBand = false;
+    SubMonoFilter subMono, tapSubMono;
     Ramp subMonoMix, dryMonitorGain;
     double subMonoCutoff = 0;
     Ramp globalRamp,delayFade,polarityRamp,midMix,sideMix;

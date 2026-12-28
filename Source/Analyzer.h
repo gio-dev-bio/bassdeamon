@@ -5,6 +5,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include "FastFft.h"
 #include "PhaseCheck.h"
 #include "StereoPhaseAnalysis.h"
 #include "SubMono.h"
@@ -12,6 +13,8 @@
 namespace bassdeamon {
 struct AnalysisFrame {
     std::array<float,2> pre{},post{},kick{};
+    // The output as it would be with every UNMASK cut at 0 dB.
+    std::array<float,2> uncut{};
     double beat=-1;
     uint64_t sequence=0;
     std::array<float,2> phase{};
@@ -257,11 +260,11 @@ public:
     using LevelTriplet=std::array<float,3>;
     using CollisionLevels=std::array<LevelTriplet,readoutBins>;
     BeatScope scope;
-    Spectrum pre{},post{},kick{},maskPost{};
+    Spectrum pre{},post{},kick{},uncut{},maskPost{};
     uint64_t discontinuities=0,consumedFrames=0;
     std::array<float,waveSize> wavePre{},wavePost{},waveKick{},sumPre{},sumPost{};
     struct Frame {
-        Spectrum pre{}, post{}, kick{}, maskPost{};
+        Spectrum pre{}, post{}, kick{}, uncut{}, maskPost{};
         CollisionLevels eventLevels{};
         bool hasSpectrum=false, hasResidual=false;
         uint64_t generation=0;
@@ -272,7 +275,7 @@ public:
         uint64_t streamGeneration() const noexcept { return generation; }
     };
     void copyFrame(Frame& frame) const noexcept {
-        frame.pre=pre; frame.post=post; frame.kick=kick;
+        frame.pre=pre; frame.post=post; frame.kick=kick; frame.uncut=uncut;
         frame.maskPost=maskPost; frame.eventLevels=eventLevels;
         frame.hasSpectrum=ready(); frame.hasResidual=residualReady(); frame.rate=rate;
         frame.generation=generation;
@@ -320,18 +323,9 @@ public:
         rate=sr;scope.prepare(sr);haveSequence=false;discontinuities=0;consumedFrames=0;resetAnalysis();
         wavePre.fill(0);wavePost.fill(0);waveKick.fill(0);sumPre.fill(0);sumPost.fill(0);
         hop=std::max(size_t(256),size_t(sr*.020));
-        if (!fftPrepared) {
-            for(size_t i=0;i<fftSize/2;++i) fftRoots[i]=std::polar(1.,-2*pi*i/fftSize);
-            for(size_t i=1,j=0;i<fftSize;++i){
-                size_t bit=fftSize>>1;
-                for(;j&bit;bit>>=1)j^=bit;
-                fftOrder[i]=uint16_t(j^=bit);
-            }
-            fftPrepared=true;
-        }
         windowSum=fastWindowSum=0;
-        for(size_t i=0;i<fftSize;++i){window[i]=blackmanHarris(i,fftSize);windowSum+=window[i];}
-        for(size_t i=0;i<fastSize;++i){fastWindow[i]=blackmanHarris(i,fastSize);fastWindowSum+=fastWindow[i];}
+        for(size_t i=0;i<fftSize;++i){const double w=blackmanHarris(i,fftSize);window[i]=float(w);windowSum+=w;}
+        for(size_t i=0;i<fastSize;++i){const double w=blackmanHarris(i,fastSize);fastWindow[i]=float(w);fastWindowSum+=w;}
     }
     void consume(AnalysisQueue& queue,double bpm=120,bool hold=false) noexcept {
         const auto budget=queue.pending();
@@ -339,8 +333,13 @@ public:
             ++consumedFrames;
             if(haveSequence&&f.sequence!=nextSequence){resetInput(hold);++discontinuities;}
             haveSequence=true;nextSequence=f.sequence+1;
-            for(auto* stream:{&f.pre,&f.post,&f.kick})for(auto& v:*stream)if(!std::isfinite(v))v=0;
-            scope.tick(f,bpm,hold);frames[count%fftSize]=f;++count;
+            for(auto* stream:{&f.pre,&f.post,&f.kick,&f.uncut})for(auto& v:*stream)if(!std::isfinite(v))v=0;
+            scope.tick(f,bpm,hold);
+            const size_t slot=count%fftSize;
+            const std::array<const std::array<float,2>*,streams> inputs{&f.pre,&f.post,&f.kick,&f.uncut};
+            for(size_t stream=0;stream<streams;++stream)for(size_t c=0;c<2;++c)
+                ring[stream][c][slot]=(*inputs[stream])[c];
+            ++count;
             // Audition samples still feed the traces and scope. A residual
             // requires two FFT windows containing only the processed output.
             if (!f.wetOutput) {
@@ -352,7 +351,7 @@ public:
             // Fixed sample hops catch short kicks even if they finish between
             // two editor updates. Collision history is NOT a gate at the end
             // of a long FFT window.
-            if(wetSamples>=fastSize&&count-lastFastCount>=hop){
+            if(spectrumEnabled&&wetSamples>=fastSize&&count-lastFastCount>=hop){
                 prepareKickGate();
                 analyze(1,post,true);analyze(2,kick,true);
                 updateEvents();lastFastCount=count;
@@ -360,14 +359,22 @@ public:
         }
         if(count==lastCount)return;
         lastCount=count;
-        if (ready()) {
+        if (spectrumEnabled && ready()) {
             analyze(0,pre);analyze(1,post);analyze(2,kick);
+            analyze(3,uncut);
             if (residualReady()) updateMask();
         }
         for(size_t i=0;i<waveSize;++i){
             const auto peak=[&](size_t t){return std::abs(scope.low[t][i])>std::abs(scope.high[t][i])?scope.low[t][i]:scope.high[t][i];};
             wavePre[i]=peak(0);wavePost[i]=peak(1);waveKick[i]=peak(2);sumPre[i]=peak(3);sumPost[i]=peak(4);
         }
+    }
+    // The spectra cost far more than the scope: skip them while the editor
+    // shows another page. Sample history keeps flowing, so they are current as
+    // soon as the page comes back.
+    void setSpectrumEnabled(bool enabled) noexcept {
+        if (spectrumEnabled && !enabled) clearCollisionHistory();
+        spectrumEnabled=enabled;
     }
     void resetInput(bool holdScope) noexcept {
         resetAnalysis();
@@ -402,10 +409,9 @@ private:
     }
     void resetAnalysis() noexcept {
         // Both FFTs read only samples written since count was reset.
-        // Leave the old ring slots alone to avoid a full-size stack temporary.
         count=lastCount=lastFastCount=wetSamples=0;
         ++generation;
-        pre.fill(-120);post.fill(-120);kick.fill(-120);
+        pre.fill(-120);post.fill(-120);kick.fill(-120);uncut.fill(-120);
         clearCollisionHistory();
         for(auto& stream:channelLevels)for(auto& channel:stream)channel.fill(-120);
         for(auto& stream:fastLevels)for(auto& channel:stream)channel.fill(-120);
@@ -441,15 +447,20 @@ private:
     void updateEvents() noexcept {
         std::array<double,2> bassEnergy{}, kickEnergy{}, joint{};
         // Use concurrent output and sidechain samples from the same window.
-        for (size_t i=0;i<fastSize;++i) {
-            const auto& f=frames[(count-fastSize+i)%fftSize];
-            const double windowedGate=fastWindow[i]*kickGate[i];
-            const double weight=windowedGate*windowedGate;
-            for (size_t c=0;c<2;++c) {
-                const double bass=double(f.post[c])*f.post[c], kickSample=double(f.kick[c])*f.kick[c];
-                bassEnergy[c]+=weight*bass;
-                kickEnergy[c]+=weight*kickSample;
-                joint[c]+=weight*std::min(bass,kickSample);
+        for (size_t c=0;c<2;++c) {
+            const float* bass=latest(1,c,fastSize,scratch[0].data());
+            const float* reference=latest(2,c,fastSize,scratch[1].data());
+            for (size_t block=0;block<fastSize;block+=256) {
+                std::array<float,8> b{},k{},j{};
+                for (size_t i=0;i<256;i+=8) for (size_t lane=0;lane<8;++lane) {
+                    const size_t n=block+i+lane;
+                    const float gate=fastWindow[n]*kickGate[n], weight=gate*gate;
+                    const float bassPower=bass[n]*bass[n], kickPower=reference[n]*reference[n];
+                    b[lane]+=weight*bassPower;
+                    k[lane]+=weight*kickPower;
+                    j[lane]+=weight*(bassPower<kickPower?bassPower:kickPower);
+                }
+                for (size_t lane=0;lane<8;++lane) { bassEnergy[c]+=b[lane];kickEnergy[c]+=k[lane];joint[c]+=j[lane]; }
             }
         }
         const size_t end=collisionAnalysisEnd(fastSize);
@@ -524,9 +535,22 @@ private:
         constexpr size_t historySlices=fftSize/sliceSize;
         std::array<double,historySlices> energy{};
         const size_t valid=std::min(count,fftSize);
-        for (size_t i=fftSize-valid;i<fftSize;++i) {
-            const auto& kickFrame=frames[(count-(fftSize-i))%fftSize].kick;
-            energy[i/sliceSize]+=.5*(double(kickFrame[0])*kickFrame[0]+double(kickFrame[1])*kickFrame[1]);
+        for (size_t c=0;c<2;++c) {
+            const float* samples=latest(2,c,valid,scratch[0].data());
+            // Slices are aligned to the newest sample.
+            for (size_t slice=0;slice<historySlices;++slice) {
+                const size_t first=std::max(slice*sliceSize,fftSize-valid), last=(slice+1)*sliceSize;
+                if (first>=last) continue;
+                const float* v=samples+(first-(fftSize-valid));
+                const size_t length=last-first;
+                std::array<float,8> sums{};
+                size_t i=0;
+                for (;i+8<=length;i+=8) for (size_t lane=0;lane<8;++lane) sums[lane]+=v[i+lane]*v[i+lane];
+                double total=0;
+                for (;i<length;++i) total+=double(v[i])*v[i];
+                for (float sum:sums) total+=sum;
+                energy[slice]+=.5*total;
+            }
         }
         const size_t lookback=std::min(historySlices-slices,size_t(std::ceil(.115*rate/sliceSize)));
         std::array<double,slices> weights{};
@@ -550,42 +574,55 @@ private:
     void analyze(int stream,Spectrum& destination,bool fast=false) noexcept {
         const size_t length=fast?fastSize:fftSize, numBins=length/2+1;
         const double sum=fast?fastWindowSum:windowSum;
-        const double scale=1/(sum*sum);
+        const float scale=float(1/(sum*sum));
         const size_t end=collisionAnalysisEnd(length);
-        bool nonzero=false;
-        for (size_t i=0;i<length;++i) {
-            const auto& frame=frames[(count-length+i)%fftSize];
-            const auto& stereo=stream==0?frame.pre:stream==1?frame.post:frame.kick;
-            const double weight=fast?fastWindow[i]*kickGate[i]:window[i];
-            const auto sample=std::complex<double>(stereo[0]*weight,stereo[1]*weight);
-            nonzero|=sample.real()!=0 || sample.imag()!=0;
-            work[fast?fftOrder[i]>>1:fftOrder[i]]=sample;
-        }
-        if (nonzero) {
-            for (size_t stage=2;stage<=length;stage<<=1) {
-                const size_t rootStep=fftSize/stage;
-                for (size_t base=0;base<length;base+=stage)
-                    for (size_t j=0;j<stage/2;++j) {
-                        const auto u=work[base+j], z=work[base+j+stage/2], w=fftRoots[j*rootStep];
-                        const std::complex<double> v(w.real()*z.real()-w.imag()*z.imag(),
-                                                     w.real()*z.imag()+w.imag()*z.real());
-                        work[base+j]=u+v;work[base+j+stage/2]=u-v;
-                    }
+        // Left and right travel as the real and imaginary parts of one FFT.
+        float peak=0;
+        for (size_t channel=0;channel<2;++channel) {
+            auto& work=channel==0?workRe:workIm;
+            const float* samples=latest(size_t(stream),channel,length,scratch[0].data());
+            float largest=0;
+            if (fast) for (size_t i=0;i<length;++i) work[i]=samples[i]*fastWindow[i]*kickGate[i];
+            else for (size_t i=0;i<length;++i) work[i]=samples[i]*window[i];
+            for (size_t i=0;i<length;++i) {
+                const float magnitude=std::abs(work[i]);
+                largest=magnitude>largest?magnitude:largest;
             }
+            peak=std::max(peak,largest);
         }
-        const auto level=[](double power){return float(10*std::log10(std::max(1e-12,power)));};
-        for (size_t b=0;b<(fast?end:numBins);++b) {
-            const auto plus=work[b],minus=std::conj(work[b?length-b:0]);
-            const double normalization=(b==0||b==length/2)?.25*scale:scale;
-            const double left=std::norm(plus+minus)*normalization;
-            const double right=std::norm(plus-minus)*normalization;
-            const auto t=size_t(stream);
-            if (fast) {fastLevels[t][0][b]=level(left);fastLevels[t][1][b]=level(right);}
-            else {
-                if (stream!=0 && b<end) {channelLevels[t][0][b]=level(left);channelLevels[t][1][b]=level(right);}
-                destination[b]=level(.5*(left+right));
+        const size_t used=fast?end:numBins;
+        if (peak>0) {
+            fft.transform(workRe.data(),workIm.data(),length);
+            const auto split=[&](size_t b,float normalization) {
+                const size_t mirror=b?length-b:0;
+                const float ar=workRe[b],ai=workIm[b],cr=workRe[mirror],ci=workIm[mirror];
+                const float lr=ar+cr,li=ai-ci,rr=ar-cr,ri=ai+ci;
+                leftPower[b]=(lr*lr+li*li)*normalization;
+                rightPower[b]=(rr*rr+ri*ri)*normalization;
+            };
+            split(0,.25f*scale);
+            for (size_t b=1;b<used;++b) split(b,scale);
+            if (used==length/2+1) split(length/2,.25f*scale);
+        } else {
+            std::fill_n(leftPower.begin(),used,0.f);
+            std::fill_n(rightPower.begin(),used,0.f);
+        }
+        const auto toDb=[](const float* power,float* level,size_t bins) {
+            for (size_t b=0;b<bins;++b) level[b]=powerDb(power[b]>1e-12f?power[b]:1e-12f);
+        };
+        const auto t=size_t(stream);
+        if (fast) {
+            toDb(leftPower.data(),fastLevels[t][0].data(),end);
+            toDb(rightPower.data(),fastLevels[t][1].data(),end);
+        } else {
+            if (stream==1 || stream==2) {
+                toDb(leftPower.data(),channelLevels[t][0].data(),end);
+                toDb(rightPower.data(),channelLevels[t][1].data(),end);
             }
+            for (size_t b=0;b<numBins;++b) leftPower[b]=.5f*(leftPower[b]+rightPower[b]);
+            toDb(leftPower.data(),destination.data(),numBins);
         }
+        if (stream==3) return;
         if (stream==0) return;
         for (size_t channel=0;channel<2;++channel) {
             if(fast){
@@ -610,13 +647,25 @@ private:
     std::array<std::array<Spectrum,2>,3> channelLevels{},fineSupport{};
     std::array<std::array<FastSpectrum,2>,3> fastLevels{},fastSupport{},measuredFastLevels{};
     std::array<FastSpectrum,2> recentCollision{},currentCollision{};
-    std::array<AnalysisFrame,fftSize> frames{};
-    std::array<double,fftSize> window{};
-    std::array<double,fastSize> fastWindow{};
+    static constexpr size_t streams=4; // PRE, POST, kick, POST without UNMASK
+    // The newest `length` samples of one channel, contiguous.
+    const float* latest(size_t stream,size_t channel,size_t length,float* buffer) const noexcept {
+        const auto& data=ring[stream][channel];
+        const size_t start=(count-length)%fftSize;
+        if (start+length<=fftSize) return data.data()+start;
+        const size_t head=fftSize-start;
+        std::copy_n(data.data()+start,head,buffer);
+        std::copy_n(data.data(),length-head,buffer+head);
+        return buffer;
+    }
+    std::array<std::array<std::array<float,fftSize>,2>,streams> ring{};
+    std::array<std::array<float,fftSize>,2> scratch{};
+    std::array<float,fftSize> window{};
+    std::array<float,fastSize> fastWindow{};
     std::array<float,fastSize> kickGate{};
-    std::array<std::complex<double>,fftSize> work{};
-    std::array<std::complex<double>,fftSize/2> fftRoots{};
-    std::array<uint16_t,fftSize> fftOrder{};
-    bool fftPrepared=false;
+    std::array<float,fftSize> workRe{},workIm{};
+    std::array<float,bins> leftPower{},rightPower{};
+    FastFft<fftSize> fft;
+    bool spectrumEnabled=true;
 };
 }

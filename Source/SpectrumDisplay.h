@@ -6,7 +6,10 @@ namespace bassdeamon {
 class SpectrumDisplay {
 public:
     using Spectrum=RelationAnalyzer::Spectrum;
-    std::array<Spectrum,3> shown{}, paired{}, trace{};
+    // Bass PRE, bass POST, kick, bass POST without the UNMASK cuts.
+    static constexpr size_t traces=4;
+    std::array<Spectrum,traces> shown{}, trace{};
+    std::array<Spectrum,3> paired{};
     Spectrum maskPost{};
     RelationAnalyzer::CollisionLevels eventLevels{};
     bool ready=false, residualReady=false;
@@ -25,7 +28,7 @@ public:
     bool advanceTrace(double nowSeconds) noexcept {
         if (!ready) return false;
         if (lastTrace<0 || nowSeconds<lastTrace) {
-            for (size_t stream=0;stream<3;++stream) trace[stream]=shown[stream];
+            for (size_t stream=0;stream<traces;++stream) trace[stream]=shown[stream];
             lastTrace=nowSeconds;
             return true;
         }
@@ -34,7 +37,7 @@ public:
         const float attack=float(1-std::exp(-dt/.045));
         const float release=float(1-std::exp(-dt/.18));
         bool changed=false;
-        for (size_t stream=0;stream<3;++stream)
+        for (size_t stream=0;stream<traces;++stream)
             for (size_t bin=0;bin<RelationAnalyzer::bins;++bin) {
                 auto& level=trace[stream][bin];
                 const float delta=shown[stream][bin]-level;
@@ -73,6 +76,7 @@ public:
                 pending[0][b]=std::max(pending[0][b],a.pre[b]);
                 pending[1][b]=std::max(pending[1][b],a.post[b]);
                 pending[2][b]=std::max(pending[2][b],a.kick[b]);
+                pending[3][b]=std::max(pending[3][b],a.uncut[b]);
             }
             // Preserve a short kick between low-rate updates. Among detected
             // events the latest frame wins, regardless of how many bands it has.
@@ -106,7 +110,7 @@ private:
     }
     std::array<Spectrum,3> pendingPaired{};
     RelationAnalyzer::CollisionLevels pendingEventLevels{};
-    std::array<Spectrum,3> pending{};
+    std::array<Spectrum,traces> pending{};
     Spectrum pendingMaskPost{};
     double nextFrame=0,lastTrace=-1;
     bool pendingData=false,pendingCollision=false;

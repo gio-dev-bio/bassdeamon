@@ -61,3 +61,28 @@ L'audit di base aveva superato 717 casi di segnale e 24 transizioni. I 90 casi d
 - Render con kick a −19,6 dBFS, Threshold −34,4, Attack 2, Hold 0, Release 29: basso a zero dall'inizio del kick fino a circa 240 ms, poi rientra al 92% in 60 ms.
 - Le sessioni salvate prima dello schema 14 riportano i parametri Peak ai nuovi default (Threshold −30, Attack 2, Hold 10, Release 30) e conservano la modalità Classic/Peak. Corretto il caso in cui una sessione schema 11 con Duck classico si riapriva in modalità Peak.
 - [ ] Da verificare in Cubase: compensazione della latenza, ascolto su loop reali.
+
+## 1.0.29: revisione completa, monitor Unmask in tempo reale, CPU
+
+Correzioni (test in `tests/Revision1029Tests.cpp` e `tests/PluginTests.cpp`):
+
+- Auto Focus ↔ Manual durante la riproduzione: residuo sopra 4 kHz da −31,9 a circa −84 dB. Low-Band Frequency portata a 0 Hz: da −31,1 a −65 dB.
+- A/B non azzera più filtri e linee di ritardo: con Phase e Saturation attivi il salto massimo fra due campioni passa da 0,67 a 0,004 (la pendenza della sinusoide di prova).
+- Campioni non finiti in ingresso durante la rampa di Power non arrivano più all'uscita.
+- Unmask: una banda rimasta su un suono già finito poteva occupare il posto di quella utile e dimezzare un colpo su due. Colpi identici ricevono ora lo stesso taglio (4,5 dB in ogni colpo, prima 2,7/3,4 alternati). Il taglio si sente quindi più regolare.
+- Sub Mono: 24 dB per ottava (Side a −24 dB un'ottava sotto la frequenza).
+
+Monitor POST: BASS OUT segue il taglio applicato in quel momento, la fetta piena è ciò che Unmask toglie, il grafico inferiore mostra lo stesso taglio in dB su scala fissa, con contorno dell'ultimo colpo ed etichetta per banda.
+
+CPU nel container Linux, un core, stereo 48 kHz / 128, prima → dopo: impostazioni iniziali 2,15 → 1,15%; Unmask Auto 2,24 → 0,93%; Manual 2,65 → 0,83%; Saturation 4x 1,70 → 1,25%; catena completa 3,35 → 2,17%; analisi 31,8 → 3,0%. Editor aperto su POST (disegno software sotto X11): 83 → 15%; Scope 33 → 7%. Da rimisurare su Mac.
+
+- [ ] Da verificare in Cubase: ascolto di Unmask e Sub Mono, consumo reale su Mac. La soglia fissa di −24 dBFS del Duck Classic è rimasta invariata.
+
+## 1.0.30: Peak Duck segue il kick, non il suo livello
+
+- Threshold è ora in dB sotto il picco di ogni colpo (−60…−6, default −24). Lo stesso kick a 0, −12 o −20 dBFS tiene muto il basso per lo stesso tempo; prima 336, 236 e 161 ms.
+- Un nuovo colpo è una salita di almeno 6 dB. I colpi deboli sopra −60 dBFS ed entro 40 dB da quelli recenti sono trattati come gli altri.
+- Il basso resta muto fino a Threshold, poi risale lungo i 12 dB successivi della coda: rientro rapido con kick corti, lento con kick lunghi. Release leviga la curva. Con coda di 80 ms, quando il basso è a −6 dB il kick è 34 dB sotto il suo picco: la sovrapposizione, e quindi il rischio di cancellazioni di fase, è minima.
+- Attack di default 5 ms (prima 2), sempre in anticipo sul colpo. Residuo sopra 4 kHz da −84 a −91 dB.
+- Schema 15: le sessioni precedenti conservano Attack, Hold e Release e riportano Threshold al default, perché un valore in dBFS non è convertibile.
+- [ ] Da ascoltare in Cubase.

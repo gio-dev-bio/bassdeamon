@@ -609,10 +609,6 @@ int main() {
             focused.unmask = focused.unmaskDirect = true;
             focused.kickReferenceHz = root;
             focused.unmaskAttenuationDb = 24;
-            focused.duck = focused.duckPeak = true;
-            focused.duckPeakCeilingDb = -3;
-            focused.duckPeakAttackMs = focused.duckPeakHoldMs = 0;
-            focused.duckPeakReleaseMs = 5;
             auto duckOnly = focused;
             duckOnly.unmask = false;
             Engine detector, baseline;
@@ -629,7 +625,7 @@ int main() {
             };
             const double upperCut = change(shared);
             require(std::abs(response.centreHz - root) < .1 && std::abs(response.upperCentreHz - shared) < 1.5,
-                    "Second Unmask bell missed an off-harmonic overlap after Peak Duck");
+                    "Second Unmask bell missed an off-harmonic overlap");
             require(upperCut < -.9 && upperCut > -4.1 && std::abs(response.gainDb(shared, sr) - upperCut) < .20,
                     "Off-harmonic Unmask curve and audio disagree or exceed the upper cut budget");
 
