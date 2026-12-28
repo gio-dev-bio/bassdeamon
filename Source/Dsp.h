@@ -29,22 +29,30 @@ struct AgcSettings { bool enabled = false, locked = false; };
 enum class UnmaskStereoMode { stereo, mid, side };
 inline constexpr int maxUnmaskBands = 4;
 inline constexpr double maxDuckDepthDb = 24.;
-// Peak Duck mutes the bass while the kick is above Threshold and fades it
-// back in afterwards. Attack is lookahead: the fade-out completes when the
+// Peak Duck mutes the bass from the kick's onset to the end of its tail and
+// fades it back in afterwards. Threshold is that end, in dB below the peak of
+// the same hit, so the level of the kick does not move the return. From there
+// the bass rises along the rest of the tail: at once after a dry kick, slowly
+// after a long one. Attack is lookahead: the fade-out completes when the
 // kick reaches the (delayed) bass, never after it.
 inline constexpr double peakDuckLookaheadMs = 10.;
-inline constexpr double defaultPeakDuckCeilingDb = -30.;
+inline constexpr double defaultPeakDuckCeilingDb = -24.;
 inline constexpr double minimumPeakDuckThresholdDb = -60.;
-inline constexpr double defaultPeakDuckAttackMs = 2.;
+inline constexpr double maximumPeakDuckThresholdDb = -6.;
+inline constexpr double defaultPeakDuckAttackMs = 5.;
 inline constexpr double defaultPeakDuckReleaseMs = 30.;
 inline constexpr double defaultPeakDuckHoldMs = 10.;
 // The kick detector bridges the gaps between waveform crests (half a period
-// of a 40 Hz kick), so the gate never follows the kick waveform itself.
-inline constexpr double peakDuckCrestBridgeMs = 12.5;
+// of a 30 Hz kick), so the gate never follows the kick waveform itself.
+inline constexpr double peakDuckCrestBridgeMs = 17.;
 inline constexpr double peakDuckMinimumReleaseMs = 10.;
-// The bass reopens only once the kick is this far below Threshold, so a
-// decaying tail cannot chatter around the threshold.
-inline constexpr double peakDuckMuteHysteresisDb = 3.;
+// A new hit is a rise of 6 dB over the lowest level since the last one. It
+// must exceed -60 dBFS and lie within 40 dB of the recent hits.
+inline constexpr double peakDuckOnsetRise = 2.;
+// The bass is fully back when the tail is this far below Threshold.
+inline constexpr double peakDuckReturnDb = 12.;
+inline constexpr double peakDuckSilence = .001;
+inline constexpr double peakDuckOnsetRange = .01;
 // The bass always fades out before the kick, never in one step.
 inline constexpr double peakDuckMinimumAttackMs = 1.;
 
@@ -930,9 +938,10 @@ public:
         duckBandMix.set(duckLowBand == (s.duckLowHz > 0) ? duckBandTarget : 0,rampSamples);
         duckPeakMix.set(peakDuckTarget,rampSamples);
         const bool runPeakDuck = peakDuckTarget > 0 || !duckPeakMix.finished();
-        const double peakDuckThreshold = runPeakDuck
-            ? gain(std::clamp(s.duckPeakCeilingDb,minimumPeakDuckThresholdDb,0.)) : 1.;
-        const double peakDuckReopen = gain(-peakDuckMuteHysteresisDb);
+        const double peakDuckTailEnd = runPeakDuck
+            ? gain(std::clamp(s.duckPeakCeilingDb,minimumPeakDuckThresholdDb,maximumPeakDuckThresholdDb)) : 1.;
+        const double peakReferenceRelease = runPeakDuck ? pole(700.,sampleRate) : 0.;
+        const int peakReferenceSamples = int(std::round(1.5*sampleRate));
         const double peakDuckRelease = runPeakDuck
             ? pole(.5*std::clamp(s.duckPeakReleaseMs,peakDuckMinimumReleaseMs,350.),sampleRate) : 0.;
         const double peakDetectorRelease = runPeakDuck ? pole(peakDuckMinimumReleaseMs,sampleRate) : 0.;
@@ -1315,11 +1324,33 @@ public:
                     } else {
                         duckPeakDetector = follow(duckPeakDetector, crest, peakDetectorRelease);
                     }
-                    // Gate with hysteresis: closed (bass muted) while the kick
-                    // is above Threshold, open again 3 dB below it.
-                    if (duckPeakDetector>=peakDuckThreshold) duckPeakGateClosed=true;
-                    else if (duckPeakDetector<peakDuckThreshold*peakDuckReopen) duckPeakGateClosed=false;
-                    const double requestedGain=duckPeakGateClosed ? 0. : 1.;
+                    // Loudest recent hit: it separates a kick from the noise
+                    // floor of its own recording.
+                    if (crest >= duckPeakReference) {
+                        duckPeakReference = crest;
+                        duckPeakReferenceRemaining = peakReferenceSamples;
+                    } else if (duckPeakReferenceRemaining > 0) --duckPeakReferenceRemaining;
+                    else duckPeakReference *= peakReferenceRelease;
+                    // Every hit is measured from its own peak, also when it
+                    // lands on the tail of the previous one.
+                    duckPeakValley=std::min(duckPeakValley,duckPeakDetector);
+                    if (duckPeakDetector>=std::max({peakDuckSilence,duckPeakReference*peakDuckOnsetRange,
+                                                    duckPeakValley*peakDuckOnsetRise})) {
+                        duckPeakReturn=0;
+                        duckPeakHit=duckPeakValley=duckPeakDetector;
+                    } else if (duckPeakDetector>duckPeakHit) {
+                        duckPeakHit=duckPeakValley=duckPeakDetector;
+                    }
+                    // The tail opens the bass, and only a new hit closes it.
+                    if (duckPeakReturn<1.) {
+                        const double tailEnd=duckPeakHit*peakDuckTailEnd;
+                        if (duckPeakDetector<peakDuckSilence) duckPeakReturn=1.;
+                        else if (duckPeakDetector<tailEnd) {
+                            const double depth=std::min(db(tailEnd/duckPeakDetector)/peakDuckReturnDb,1.);
+                            duckPeakReturn=std::max(duckPeakReturn,depth*depth*(3.-2.*depth));
+                        }
+                    }
+                    const double requestedGain=duckPeakReturn;
                     // Hold, then release, the mute.
                     if (requestedGain<=duckPeakHeldGain) {
                         duckPeakHeldGain=duckPeakReleaseStage=requestedGain;
@@ -2097,8 +2128,9 @@ private:
     void resetPeakDuckEnvelope() noexcept {
         duckPeakSmoothedGain=duckPeakHeldGain=duckPeakReleaseStage=1.;
         duckPeakHoldRemaining=duckPeakBridgeRemaining=0;
-        duckPeakDetector=0;
-        duckPeakGateClosed=false;
+        duckPeakDetector=duckPeakHit=duckPeakValley=duckPeakReference=0;
+        duckPeakReferenceRemaining=0;
+        duckPeakReturn=1.;
         if (peakDuckAttackSamples >= 0) resizePeakDuckAttack(peakDuckAttackSamples);
     }
     // Attack over the lookahead: a sliding minimum over attack+1 samples,
@@ -2158,7 +2190,9 @@ private:
     }
     double duckPeakSmoothedGain = 1., duckPeakHeldGain = 1., duckPeakReleaseStage = 1.;
     double duckPeakDetector = 0;
-    bool duckPeakGateClosed = false;
+    double duckPeakReturn = 1.;
+    double duckPeakHit = 0, duckPeakValley = 0, duckPeakReference = 0;
+    int duckPeakReferenceRemaining = 0;
     int duckPeakHoldRemaining = 0, duckPeakBridgeRemaining = 0;
     std::vector<double> peakDuckMinValue;
     std::array<MovingAverage,2> peakDuckAverage;

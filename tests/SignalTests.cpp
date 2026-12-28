@@ -24,12 +24,12 @@ std::complex<double> noiseBin(const std::vector<float>& samples, int rate, doubl
     return component;
 }
 
-// Peak Duck: the bass is muted while the kick envelope is above Threshold,
-// with a lookahead fade-out (Attack), Hold and a smooth fade-in (Release).
+// Peak Duck: the bass is muted from the onset of the kick until its tail has
+// fallen by Threshold below the peak of that hit, with a lookahead fade-out (Attack), Hold and a smooth fade-in (Release).
 void verifyPeakDuck() {
     Settings defaults;
-    if (defaults.duckPeakAttackMs!=2 || defaults.duckPeakReleaseMs!=30 || defaults.duckPeakHoldMs!=10 ||
-        defaults.duckPeakCeilingDb!=-30)
+    if (defaults.duckPeakAttackMs!=5 || defaults.duckPeakReleaseMs!=30 || defaults.duckPeakHoldMs!=10 ||
+        defaults.duckPeakCeilingDb!=-24)
         throw std::runtime_error("Incorrect default Peak Duck settings");
     Settings base=defaults;
     base.glue=base.unmask=false;
@@ -83,16 +83,21 @@ void verifyPeakDuck() {
         std::fill(step.k.begin()+hit,step.k.begin()+hitEnd,.5f);
         const auto gainAt=[&](const Signal& wet,int i){ return wet.l[size_t(i)]/.25; };
 
-        // A kick below Threshold leaves the bass untouched.
+        // The level of the kick does not move the mute, down to -60 dBFS,
+        // where the sidechain counts as silent.
         {
-            Settings settings=base;
-            settings.duckPeakCeilingDb=-3;
-            const auto open=process(step,&step.k,&step.k,2,31,settings);
+            const auto reference=process(step,&step.k,&step.k,2,31,base);
+            auto quiet=step;
+            for (auto& value : quiet.k) value*=.25f;
+            if (process(quiet,&quiet.k,&quiet.k,2,31,base).l!=reference.l)
+                throw std::runtime_error("The kick level changed the Peak Duck timing");
+            for (auto& value : quiet.k) value*=.0075f;
+            const auto open=process(quiet,&quiet.k,&quiet.k,2,31,base);
             for (int i=0;i<total-latency;++i)
-                if (gainAt(open,i)!=1.) throw std::runtime_error("Peak Duck muted the bass below Threshold");
+                if (gainAt(open,i)!=1.) throw std::runtime_error("Peak Duck muted the bass on a silent sidechain");
         }
 
-        // Above Threshold the bass is silent for the whole kick plus Hold,
+        // The bass is silent for the whole kick plus Hold,
         // fades out before the kick and back in along a smooth curve.
         for (const double attackMs : {0.,2.,5.,10.}) {
             Settings settings=base;
@@ -137,7 +142,7 @@ void verifyPeakDuck() {
         }
     }
     std::cout<<"PASS Peak Duck latency, block invariance and dry path without sidechain from 44.1 to 192 kHz\n";
-    std::cout<<"PASS Peak Duck mute above Threshold, lookahead fade-out, Hold and smooth fade-in\n";
+    std::cout<<"PASS Peak Duck mute at any kick level, lookahead fade-out, Hold and smooth fade-in\n";
 
     // Musical fades with a real kick (pitch drop and a 3 kHz click), for
     // every timing and threshold: one fade-out and one fade-in per kick, no
@@ -173,6 +178,38 @@ void verifyPeakDuck() {
             worstCorner=std::max(worstCorner,std::abs(g-2*previous+bass[size_t(n-2)]/.25));
         }
     }
+    // Accents: loud and soft hits mute the bass for the same time, and the bass
+    // stays below -20 dB until the kick is about Threshold below its own peak, so the
+    // two never overlap at a level where their phase would matter.
+    for (const double root : {32.,50.,65.}) for (const double decay : {.03,.05,.08}) {
+        Engine engine;
+        engine.prepare(rate,bassdeamon::peakDuckLookaheadMs);
+        const int beat=rate/2, latency=engine.latencySamples();
+        std::vector<float> bass(static_cast<size_t>(rate*3),.25f), kick(bass.size());
+        const auto accent=[](int hit) { return std::array<double,3>{.9,.25,.06}[size_t(hit%3)]; };
+        const auto envelope=[&](double t) { return std::exp(-t/decay); };
+        for (size_t n=0;n<kick.size();++n) {
+            const double t=double(n%size_t(beat))/rate;
+            const double phase=2*pi*(root*t+90*.025*(1-std::exp(-t/.025)));
+            kick[n]=float(accent(int(n)/beat)*envelope(t)*std::sin(phase));
+        }
+        for (int start=0;start<int(bass.size());start+=128) {
+            float* output[]{bass.data()+start};
+            const float* reference[]{kick.data()+start};
+            engine.process(output,1,reference,1,int(std::min<size_t>(128,bass.size()-size_t(start))),base);
+        }
+        double shortest=1e9, longest=0;
+        for (int hit=0;hit<5;++hit) {
+            int n=hit*beat+latency+rate/50;
+            while (bass[size_t(n)]<.025f && n<(hit+1)*beat) ++n;
+            const double returned=double(n-latency-hit*beat)/rate;
+            shortest=std::min(shortest,returned);longest=std::max(longest,returned);
+            if (bassdeamon::db(envelope(returned))>-24.5) throw std::runtime_error("Peak Duck returns the bass over the kick tail");
+        }
+        if (longest-shortest>.002) throw std::runtime_error("Accents change the length of the Peak Duck mute");
+        if (longest>decay*3.454+.1) throw std::runtime_error("Peak Duck returns the bass too late after the kick");
+    }
+    std::cout<<"PASS Peak Duck treats loud and soft hits alike and keeps the bass off the kick tail\n";
     // A hard step would be 1; the shortest fades (1 ms out, 10 ms in) stay far below.
     if (worstCorner>.01) throw std::runtime_error("Peak Duck fades have a corner");
     std::cout<<"PASS Peak Duck fades over all timings and thresholds: no chatter, largest bend "<<worstCorner<<"\n";

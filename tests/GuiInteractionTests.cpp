@@ -43,10 +43,10 @@ int interactionTests(){
         ensure(state.getRawParameterValue("duck.peak")->load()==1 &&
                state.getRawParameterValue("duck.on")->load()==0,
                "A fresh instance must start with Peak Duck selected and Duck off");
-        ensure(std::abs(state.getRawParameterValue("duck.peakAttack")->load()-2)<.0001f &&
+        ensure(std::abs(state.getRawParameterValue("duck.peakAttack")->load()-5)<.0001f &&
                std::abs(state.getRawParameterValue("duck.peakRelease")->load()-30)<.0001f &&
                std::abs(state.getRawParameterValue("duck.peakHold")->load()-10)<.0001f &&
-               std::abs(state.getRawParameterValue("duck.peakCeiling")->load()+30)<.0001f,
+               std::abs(state.getRawParameterValue("duck.peakCeiling")->load()+24)<.0001f,
                "A fresh instance has incorrect Peak Duck parameter defaults");
         const int latency=int(std::round(bassdeamon::peakDuckLookaheadMs*.001*rate));
         ensure(processor->getLatencySamples()==latency,"The Peak Duck lookahead latency is not reported to the host");
@@ -152,7 +152,7 @@ int interactionTests(){
         ensure(processor->parameters.getRawParameterValue("duck.peak")->load()==1 &&
                gui->control("duck.peakCeiling")->isVisible() && !gui->control("duck.amount")->isVisible() &&
                peakAttack->isVisible() && peakRelease->isVisible() && gui->control("duck.peakHold")->isVisible() &&
-               std::abs(peakAttack->slider.getValue()-2)<.0001 && std::abs(peakRelease->slider.getValue()-30)<.0001 &&
+               std::abs(peakAttack->slider.getValue()-5)<.0001 && std::abs(peakRelease->slider.getValue()-30)<.0001 &&
                !gui->control("duck.attack")->isVisible() && !gui->control("duck.multiband")->isVisible(),
                "Peak Duck did not expose Threshold, Attack, Hold and Release");
         ensure(peakAttack->slider.getSliderStyle()==juce::Slider::RotaryHorizontalVerticalDrag &&
@@ -167,7 +167,7 @@ int interactionTests(){
         // Real audio: the bass is silent when the kick reaches it, after a
         // lookahead fade-out, and the meter shows the mute.
         processor->prepareToPlay(rate,256);
-        const int attack=int(std::round(2*.001*rate));
+        const int attack=int(std::round(bassdeamon::defaultPeakDuckAttackMs*.001*rate));
         constexpr int kickStart=1024, length=4096;
         std::vector<float> output;
         for (int start=0;start<length;start+=256) {
@@ -207,10 +207,17 @@ int interactionTests(){
         BassDeamonProcessor::copyXmlToBinary(*previous,previousState);
         processor->setStateInformation(previousState.getData(),int(previousState.getSize()));
         const auto peakValue=[&](const char* id){ return processor->parameters.getRawParameterValue(id)->load(); };
-        ensure(peakValue("duck.peak")==1 && std::abs(peakValue("duck.peakAttack")-2)<.001f &&
+        ensure(peakValue("duck.peak")==1 && std::abs(peakValue("duck.peakAttack")-5)<.001f &&
                std::abs(peakValue("duck.peakRelease")-30)<.001f && std::abs(peakValue("duck.peakHold")-10)<.001f &&
-               std::abs(peakValue("duck.peakCeiling")+30)<.001f,
+               std::abs(peakValue("duck.peakCeiling")+24)<.001f,
                "A Peak Duck preset from before the redesign kept its old timings");
+        // Schema 14 stored Threshold in dBFS: only that value is reset.
+        previous->setAttribute("schemaVersion",14);
+        BassDeamonProcessor::copyXmlToBinary(*previous,previousState);
+        processor->setStateInformation(previousState.getData(),int(previousState.getSize()));
+        ensure(std::abs(peakValue("duck.peakCeiling")+24)<.001f && std::abs(peakValue("duck.peakAttack")-4)<.001f &&
+               std::abs(peakValue("duck.peakRelease")-16)<.001f && std::abs(peakValue("duck.peakHold")-8)<.001f,
+               "A 1.0.28 session did not keep its Peak Duck timings with the default Threshold");
         processor->setStateInformation(legacyState.getData(),int(legacyState.getSize()));
         gui->refreshDisplayPage();
         ensure(peakValue("duck.peak")==0 &&
@@ -691,10 +698,8 @@ int interactionTests(){
     ensure(editor->unmaskDisplay.shown.centreHz==0,
            "POST shows a cut after Duck already brought the bass below the kick");
 
-    set("duck.peak",1);
-    // A sustained key below Threshold keeps the gate open: Unmask still
-    // sees both deliberately close levels.
-    set("duck.peakCeiling",0);
+    // Without Duck, Unmask sees both deliberately close levels again.
+    set("duck.on",0);
     set("unmask.kickReferenceHz",55);
     for (int b = 0; b < 560; ++b) {
         for (int n = 0; n < 256; ++n) {
@@ -713,9 +718,9 @@ int interactionTests(){
     std::sort(centres.begin(), centres.end());
     ensure(std::abs(centres[2]-55)<1.5 && std::abs(centres[3]-116)<1.5
            && dualBell.gainDb(116,48000)<-.1,
-           "POST curve did not show both applied Unmask filters after Peak Duck");
+           "POST curve did not show both applied Unmask filters without Duck");
     std::cout<<"PASS POST shows the learned root and off-harmonic residual at "
-             <<dualBell.centreHz<<" and "<<dualBell.upperCentreHz<<" Hz after Peak Duck\n";
+             <<dualBell.centreHz<<" and "<<dualBell.upperCentreHz<<" Hz without Duck\n";
     p.setStateInformation(audioState.getData(),int(audioState.getSize()));visualTick();
     for(int b=0;b<200;++b){host.time=b*256/48000.;for(int n=0;n<256;++n){buffer.setSample(0,n,float(.6*std::sin(2*bassdeamon::pi*75*(b*256+n)/48000.)));buffer.setSample(1,n,0);}
         p.processBlock(buffer,midi);if(b>100)output+=buffer.getRMSLevel(0,0,256);visualTick();}

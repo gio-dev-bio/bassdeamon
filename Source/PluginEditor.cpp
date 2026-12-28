@@ -460,14 +460,14 @@ BassDeamonEditor::BassDeamonEditor(BassDeamonProcessor& p):AudioProcessorEditor(
         [this](float value) { refreshDuckControls(value > .5f); face.repaint(); }, &processor.undoManager);
     duckClassic.onClick=[this] { duckModeAttachment->setValueAsCompleteGesture(0.f); };
     duckPeak.onClick=[this] { duckModeAttachment->setValueAsCompleteGesture(1.f); };
-    addKnob("duck.peakCeiling","THRESHOLD"," dBFS",false,{},
-        "The bass is muted while the kick is above this level, and returns once the kick falls 3 dB below it.");
+    addKnob("duck.peakCeiling","THRESHOLD"," dB",false,{},
+        "How far the tail of the kick must fall below its own peak before the bass returns. From there the bass rises along the rest of the tail. The level of the kick does not matter.");
     addKnob("duck.peakAttack","ATTACK"," ms",false,{},
         "Lookahead fade-out: the bass fades out over this time and is silent when the kick arrives (1 ms minimum).");
     addKnob("duck.peakRelease","RELEASE"," ms",false,{},
-        "Fade-in of the bass after Hold (10 ms minimum).");
+        "Smoothness of the return after Hold (10 ms minimum). A long kick tail also slows the return.");
     addKnob("duck.peakHold","HOLD"," ms",false,{},
-        "Keep the bass muted this long after the kick falls below Threshold.");
+        "Keep the bass muted this long after the tail of the kick reaches Threshold.");
     addKnob("duck.attack","ATTACK"," ms",false,{},"Duck attack, 0 to 20 ms.");
     addKnob("duck.release","RELEASE"," ms",false,{},"Duck release in milliseconds.");
     addSwitch("duck.multiband","LOW-BAND",{},"Switch between full-band and low-band ducking.");
@@ -1068,7 +1068,7 @@ void BassDeamonEditor::paintConsole(juce::Graphics& g) {
         console::text(g,"LOOKAHEAD",{duckFieldX,684,duckFieldWidth,16},10,console::amber,juce::Justification::centred);
         console::text(g,juce::String(int(bassdeamon::peakDuckLookaheadMs))+" MS",{duckFieldX,699,duckFieldWidth,16},10,
                       console::amber,juce::Justification::centred);
-        console::text(g,"BASS MUTED WHILE THE KICK IS ABOVE THRESHOLD",{420,734,356,24},11,console::muted,
+        console::text(g,"BASS MUTED UNTIL THE KICK TAIL ENDS",{420,734,356,24},11,console::muted,
                       juce::Justification::centred);
         g.setColour(console::muted.withAlpha(.55f));
         g.drawLine(697,625,697,723,1.f);
